@@ -29,7 +29,8 @@ jobs:
         env:
           ASPNETCORE_URLS: http://127.0.0.1:8080
           DATA_FILE: /tmp/data.json
-          JWT_SECRET: segredo-de-teste-ci
+          JWT_SECRET: segredo-de-teste-ci-com-mais-de-32-caracteres
+          
           ADMIN_TOKEN: admin-de-teste-ci-com-mais-de-32-caracteres
           MP_WEBHOOK_SECRET: webhook-de-teste-ci
           FRONTEND_ORIGIN: https://tiagomarcelino1.github.io
