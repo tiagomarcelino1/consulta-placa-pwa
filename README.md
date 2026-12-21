@@ -32,3 +32,6 @@ Backend hospedado no Render gratuito (Docker, HTTPS) e ligado ao PWA em `config.
 ## Testes
 
 CI (`.github/workflows/pages.yml`) compila o C#, sobe a API e testa: health, consulta grátis, cadastro, pedido idempotente, simulação sandbox, relatório, PDF, CORS permitido/negado, headers de segurança, webhook com assinatura inválida (401), backup admin e arquivo `.bak`; depois publica o PWA no GitHub Pages. Push na `main` também redeploya o Render.
+
+DATABASE_URL=postgresql://usuario:senha@host/banco?sslmode=require
+REQUIRE_DATABASE=true

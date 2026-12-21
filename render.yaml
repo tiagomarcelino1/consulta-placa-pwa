@@ -1,8 +1,7 @@
 # Backend Consulta Placa no Render (plano gratuito).
 # Segredos ficam no cofre de variáveis do Render, nunca no repositório.
-# ATENÇÃO anti-perda: o plano gratuito não tem disco persistente; DATA_FILE em /tmp
-# é efêmero (some em redeploy/reinício). Para produção com clientes pagantes,
-# migrar para Postgres gerenciado com backup ou disco persistente pago.
+# Produção: DATABASE_URL (Postgres/Neon) obrigatório com REQUIRE_DATABASE=true.
+# DATA_FILE é só fallback local/sandbox e é efêmero no plano gratuito.
 services:
   - type: web
     name: consulta-placa-api
@@ -18,6 +17,10 @@ services:
         value: Production
       - key: DATA_FILE
         value: /tmp/data.json
+      - key: REQUIRE_DATABASE
+        value: "true"
+      - key: DATABASE_URL
+        sync: false
       - key: FRONTEND_ORIGIN
         value: https://tiagomarcelino1.github.io
       - key: PRECO_RELATORIO
