@@ -1,0 +1,84 @@
+name: Publicar PWA e compilar backend
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  backend:
+    name: Compilar backend C#
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - name: dotnet build
+        run: dotnet build backend/ConsultaPlaca.Api/ConsultaPlaca.Api.csproj -c Release
+      - name: Smoke test da API (sandbox/mock)
+        env:
+          ASPNETCORE_URLS: http://127.0.0.1:8080
+          DATA_FILE: /tmp/data.json
+        run: |
+          dotnet backend/ConsultaPlaca.Api/bin/Release/net8.0/ConsultaPlaca.Api.dll &
+          for i in $(seq 1 30); do curl -fs http://127.0.0.1:8080/health && break || sleep 1; done
+          curl -fs http://127.0.0.1:8080/api/consulta/gratis/ABC1D23
+          TOKEN=$(curl -fs -X POST http://127.0.0.1:8080/api/auth/registrar -H 'Content-Type: application/json' -d '{"email":"teste@example.com","senha":"12345678"}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
+          ORDER=$(curl -fs -X POST http://127.0.0.1:8080/api/pedidos -H 'Content-Type: application/json' -H "Authorization: Bearer $TOKEN" -d '{"placa":"ABC1D23"}')
+          echo "$ORDER"
+          ID=$(echo "$ORDER" | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+          curl -fs -X POST "http://127.0.0.1:8080/api/pedidos/$ID/simular-pagamento" -H "Authorization: Bearer $TOKEN"
+          curl -fs "http://127.0.0.1:8080/api/pedidos/$ID/relatorio" -H "Authorization: Bearer $TOKEN"
+          curl -fs "http://127.0.0.1:8080/api/pedidos/$ID/relatorio.pdf" -H "Authorization: Bearer $TOKEN" -o /tmp/relatorio.pdf
+          head -c 4 /tmp/relatorio.pdf | grep -q '%PDF'
+          echo "Smoke test OK"
+
+  deploy:
+    name: Publicar GitHub Pages
+    needs: backend
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Gerar ícones do PWA e montar site
+        run: |
+          pip install --quiet pillow
+          mkdir -p _site/icons
+          cp index.html config.js manifest.webmanifest sw.js _site/
+          python3 - <<'PY'
+          from PIL import Image, ImageDraw, ImageFont
+          def icon(size, path, maskable=False):
+              img = Image.new('RGB', (size, size), (11, 61, 92))
+              d = ImageDraw.Draw(img)
+              pad = int(size * (0.22 if maskable else 0.10))
+              d.rounded_rectangle([pad, int(size*0.30), size-pad, int(size*0.70)], radius=int(size*0.06), fill=(255,255,255), outline=(14,124,134), width=max(2,int(size*0.02)))
+              d.rectangle([pad, int(size*0.30), size-pad, int(size*0.42)], fill=(14,124,134))
+              try:
+                  font = ImageFont.load_default(size=int(size*0.16))
+              except TypeError:
+                  font = ImageFont.load_default()
+              d.text((size/2, size*0.56), 'ABC1D23', fill=(11,61,92), font=font, anchor='mm')
+              img.save(path)
+          icon(192, '_site/icons/icon-192.png')
+          icon(512, '_site/icons/icon-512.png')
+          icon(512, '_site/icons/icon-maskable-512.png', maskable=True)
+          PY
+          ls -R _site
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+      - id: deployment
+        uses: actions/deploy-pages@v4
