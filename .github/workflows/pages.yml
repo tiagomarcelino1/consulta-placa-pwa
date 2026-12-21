@@ -30,18 +30,31 @@ jobs:
           ASPNETCORE_URLS: http://127.0.0.1:8080
           DATA_FILE: /tmp/data.json
           JWT_SECRET: segredo-de-teste-ci
+          ADMIN_TOKEN: admin-de-teste-ci-com-mais-de-32-caracteres
+          MP_WEBHOOK_SECRET: webhook-de-teste-ci
+          FRONTEND_ORIGIN: https://tiagomarcelino1.github.io
         run: |
           dotnet backend/ConsultaPlaca.Api/bin/Release/net8.0/ConsultaPlaca.Api.dll &
           for i in $(seq 1 30); do curl -fs http://127.0.0.1:8080/health && break || sleep 1; done
           curl -fs http://127.0.0.1:8080/api/consulta/gratis/ABC1D23
           TOKEN=$(curl -fs -X POST http://127.0.0.1:8080/api/auth/registrar -H 'Content-Type: application/json' -d '{"email":"teste@example.com","senha":"12345678"}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
-          ORDER=$(curl -fs -X POST http://127.0.0.1:8080/api/pedidos -H 'Content-Type: application/json' -H "Authorization: Bearer $TOKEN" -d '{"placa":"ABC1D23"}')
+          ORDER=$(curl -fs -X POST http://127.0.0.1:8080/api/pedidos -H 'Content-Type: application/json' -H "Authorization: Bearer $TOKEN" -H 'Idempotency-Key: teste-ci-1' -d '{"placa":"ABC1D23"}')
           echo "$ORDER"
           ID=$(echo "$ORDER" | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
           curl -fs -X POST "http://127.0.0.1:8080/api/pedidos/$ID/simular-pagamento" -H "Authorization: Bearer $TOKEN"
           curl -fs "http://127.0.0.1:8080/api/pedidos/$ID/relatorio" -H "Authorization: Bearer $TOKEN"
           curl -fs "http://127.0.0.1:8080/api/pedidos/$ID/relatorio.pdf" -H "Authorization: Bearer $TOKEN" -o /tmp/relatorio.pdf
           head -c 4 /tmp/relatorio.pdf | grep -q '%PDF'
+          ORDER2=$(curl -fs -X POST http://127.0.0.1:8080/api/pedidos -H 'Content-Type: application/json' -H "Authorization: Bearer $TOKEN" -H 'Idempotency-Key: teste-ci-1' -d '{"placa":"ABC1D23"}')
+          test "$ORDER2" = "$ORDER"
+          curl -sI -H 'Origin: https://tiagomarcelino1.github.io' http://127.0.0.1:8080/health | grep -qi 'access-control-allow-origin: https://tiagomarcelino1.github.io'
+          ! curl -sI -H 'Origin: https://evil.example' http://127.0.0.1:8080/health | grep -qi 'access-control-allow-origin'
+          curl -sI http://127.0.0.1:8080/health | grep -qi 'x-content-type-options: nosniff'
+          TS=$(date +%s%3N)
+          CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:8080/webhooks/mercadopago -H 'Content-Type: application/json' -H "x-signature: ts=$TS,v1=00" -H 'x-request-id: teste' -d '{"data":{"id":"123"}}')
+          test "$CODE" = "401"
+          curl -fs http://127.0.0.1:8080/api/admin/backup -H 'Authorization: Bearer admin-de-teste-ci-com-mais-de-32-caracteres' | grep -q 'orders'
+          test -f /tmp/data.json.bak
           echo "Smoke test OK"
           kill %1 || true
 
