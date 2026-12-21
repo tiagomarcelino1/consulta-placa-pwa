@@ -232,12 +232,29 @@ async Task<(object? data, string? erro)> FetchProvider(string placa, bool comple
     if (prefix is null) return (null, $"VEHICLE_PROVIDER inválido: '{providerName}'. Use mock, getbyte ou zapcar.");
     var template = Env($"{prefix}_URL_TEMPLATE");
     var apiKey = Env($"{prefix}_API_KEY");
-    if (string.IsNullOrWhiteSpace(template) || string.IsNullOrWhiteSpace(apiKey))
-        return (null, $"Pendência: configure {prefix}_URL_TEMPLATE (com {{placa}} e {{tipo}}) e {prefix}_API_KEY no cofre de segredos. Sem isso, use VEHICLE_PROVIDER=mock.");
-    var url = template.Replace("{placa}", Uri.EscapeDataString(placa)).Replace("{tipo}", completa ? "completa" : "gratis");
-    if (!url.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
-        return (null, $"{prefix}_URL_TEMPLATE deve ser HTTPS.");
-    using var req = new HttpRequestMessage(HttpMethod.Get, url);
+    if (string.IsNullOrWhiteSpace(apiKey))
+        return (null, $"Pendência: configure {prefix}_API_KEY no cofre de segredos (sandbox: chave de teste). Sem isso, use VEHICLE_PROVIDER=mock.");
+    string? zapBase = null;
+    HttpRequestMessage req;
+    if (providerName == "zapcar")
+    {
+        zapBase = string.IsNullOrWhiteSpace(template) ? "https://api.zapcarconsulta.com.br" : template.TrimEnd('/');
+        req = new HttpRequestMessage(HttpMethod.Post, zapBase + "/v1/consultas");
+        req.Headers.TryAddWithoutValidation("Idempotency-Key", Guid.NewGuid().ToString("N"));
+        req.Content = new StringContent(JsonSerializer.Serialize(new { servico = completa ? "consulta-completa" : "consulta", placa, incluir_fipe = completa }), Encoding.UTF8, "application/json");
+    }
+    else if (providerName == "getbyte" && string.IsNullOrWhiteSpace(template))
+    {
+        req = new HttpRequestMessage(HttpMethod.Post, "https://gateway.getbyte.co/api/v1/vehicles/data-v2");
+        req.Content = new StringContent(JsonSerializer.Serialize(new { plate = placa }), Encoding.UTF8, "application/json");
+    }
+    else
+    {
+        var url = template.Replace("{placa}", Uri.EscapeDataString(placa)).Replace("{tipo}", completa ? "completa" : "gratis");
+        if (!url.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) return (null, $"{prefix}_URL_TEMPLATE deve ser HTTPS.");
+        req = new HttpRequestMessage(HttpMethod.Get, url);
+    }
+    using var _req = req;
     var header = Env($"{prefix}_AUTH_HEADER", "Authorization");
     var value = header.Equals("Authorization", StringComparison.OrdinalIgnoreCase) ? $"Bearer {apiKey}" : apiKey;
     req.Headers.TryAddWithoutValidation(header, value);
@@ -246,6 +263,22 @@ async Task<(object? data, string? erro)> FetchProvider(string placa, bool comple
         using var resp = await http.SendAsync(req);
         var body = await resp.Content.ReadAsStringAsync();
         if (!resp.IsSuccessStatusCode) return (null, $"{providerName} respondeu {(int)resp.StatusCode}. Verifique chave/saldo/plano da API.");
+        if (providerName == "zapcar" && zapBase is not null)
+        {
+            for (var attempt = 0; attempt < 20; attempt++)
+            {
+                using var created = JsonDocument.Parse(body);
+                var status = created.RootElement.TryGetProperty("status", out var stEl) ? stEl.GetString() : null;
+                if (status is not ("processando" or "pending" or "processing")) break;
+                var consultaId = created.RootElement.GetProperty("id").GetString();
+                await Task.Delay(3000);
+                using var poll = new HttpRequestMessage(HttpMethod.Get, zapBase + "/v1/consultas/" + Uri.EscapeDataString(consultaId ?? ""));
+                poll.Headers.TryAddWithoutValidation(header, value);
+                using var pollResp = await http.SendAsync(poll);
+                body = await pollResp.Content.ReadAsStringAsync();
+                if (!pollResp.IsSuccessStatusCode) return (null, $"zapcar respondeu {(int)pollResp.StatusCode} ao buscar o resultado.");
+            }
+        }
         var clean = Sanitize(JsonDocument.Parse(body).RootElement);
         object Vehicle() => new
         {
@@ -256,8 +289,8 @@ async Task<(object? data, string? erro)> FetchProvider(string placa, bool comple
             anoModelo = FindValue(clean, "anomodelo"),
             cor = FindValue(clean, "cor"),
             combustivel = FindValue(clean, "combustivel"),
-            municipio = FindValue(clean, "municipio", "cidade"),
-            uf = FindValue(clean, "uf", "estado")
+            municipio = FindValue(clean, "municipio", "cidade", "cidadeplaca"),
+            uf = FindValue(clean, "uf", "estado", "ufplaca")
         };
         if (!completa)
         {
