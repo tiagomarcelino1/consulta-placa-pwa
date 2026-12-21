@@ -1,0 +1,501 @@
+using System.Globalization;
+using System.Net.Http.Headers;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+
+// Consulta Placa — backend SaaS multiusuário (ASP.NET Core, .NET 8)
+// Configuração 100% por variáveis de ambiente (ver .env.example na raiz do repo).
+// Sem MP_ACCESS_TOKEN e/ou sem chave da API de placa, roda em sandbox/mock:
+// nenhum pagamento real é criado e nenhum dado real de veículo é consultado.
+
+var builder = WebApplication.CreateBuilder(args);
+var app = builder.Build();
+
+string Env(string name, string fallback = "") => Environment.GetEnvironmentVariable(name) ?? fallback;
+var jsonOpts = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase, WriteIndented = true };
+var preco = decimal.TryParse(Env("PRECO_RELATORIO", "29.90"), NumberStyles.Any, CultureInfo.InvariantCulture, out var p) ? p : 29.90m;
+var jwtSecret = Env("JWT_SECRET");
+if (string.IsNullOrWhiteSpace(jwtSecret))
+{
+    if (app.Environment.IsProduction())
+        throw new InvalidOperationException("JWT_SECRET é obrigatório em produção.");
+    jwtSecret = "dev-only-secret-troque-em-producao-0123456789";
+}
+var mpToken = Env("MP_ACCESS_TOKEN");
+var mpSandbox = string.IsNullOrWhiteSpace(mpToken) || Env("MP_SANDBOX").Equals("true", StringComparison.OrdinalIgnoreCase);
+var providerName = Env("VEHICLE_PROVIDER", "mock").ToLowerInvariant();
+var store = new Store(Env("DATA_FILE", "data.json"), jsonOpts);
+var http = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+
+app.Use(async (ctx, next) =>
+{
+    var origin = Env("FRONTEND_ORIGIN", "*");
+    ctx.Response.Headers.AccessControlAllowOrigin = origin;
+    ctx.Response.Headers.AccessControlAllowHeaders = "Content-Type, Authorization";
+    ctx.Response.Headers.AccessControlAllowMethods = "GET, POST, OPTIONS";
+    if (ctx.Request.Method == "OPTIONS") { ctx.Response.StatusCode = 204; return; }
+    await next();
+});
+
+static string NormPlate(string? v) => Regex.Replace((v ?? "").ToUpperInvariant(), "[^A-Z0-9]", "");
+static bool ValidPlate(string placa) => Regex.IsMatch(placa, "^[A-Z]{3}[0-9][A-Z0-9][0-9]{2}$");
+static IResult Erro(string msg, int status = 400) => Results.Json(new { erro = msg }, statusCode: status);
+
+string HashPassword(string senha, string saltB64)
+{
+    var salt = Convert.FromBase64String(saltB64);
+    var hash = Rfc2898DeriveBytes.Pbkdf2(senha, salt, 120_000, HashAlgorithmName.SHA256, 32);
+    return Convert.ToBase64String(hash);
+}
+string MakeToken(User u)
+{
+    static string B64(byte[] b) => Convert.ToBase64String(b).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+    var header = B64(Encoding.UTF8.GetBytes("{\"alg\":\"HS256\",\"typ\":\"JWT\"}"));
+    var exp = DateTimeOffset.UtcNow.AddDays(7).ToUnixTimeSeconds();
+    var payload = B64(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { sub = u.Id, email = u.Email, exp })));
+    using var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(jwtSecret));
+    var sig = B64(hmac.ComputeHash(Encoding.UTF8.GetBytes($"{header}.{payload}")));
+    return $"{header}.{payload}.{sig}";
+}
+User? CurrentUser(HttpRequest req)
+{
+    var auth = req.Headers.Authorization.ToString();
+    if (!auth.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)) return null;
+    var parts = auth[7..].Split('.');
+    if (parts.Length != 3) return null;
+    static byte[] FromB64(string s) { s = s.Replace('-', '+').Replace('_', '/'); return Convert.FromBase64String(s.PadRight(s.Length + (4 - s.Length % 4) % 4, '=')); }
+    try
+    {
+        using var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(jwtSecret));
+        var expected = hmac.ComputeHash(Encoding.UTF8.GetBytes($"{parts[0]}.{parts[1]}"));
+        if (!CryptographicOperations.FixedTimeEquals(expected, FromB64(parts[2]))) return null;
+        using var doc = JsonDocument.Parse(FromB64(parts[1]));
+        if (doc.RootElement.GetProperty("exp").GetInt64() < DateTimeOffset.UtcNow.ToUnixTimeSeconds()) return null;
+        var id = doc.RootElement.GetProperty("sub").GetString();
+        return store.Users.FirstOrDefault(u => u.Id == id);
+    }
+    catch { return null; }
+}
+
+// ---------- Provedor de dados do veículo (mock | getbyte | zapcar) ----------
+static int PlateHash(string placa) { var h = 0; foreach (var c in placa) h = (h * 31 + c) % 9973; return h; }
+object MockVehicle(string placa)
+{
+    var h = PlateHash(placa);
+    var cars = new[] { ("Fiat", "Argo Drive 1.0"), ("Volkswagen", "Gol 1.6 MSI"), ("Chevrolet", "Onix LT"), ("Hyundai", "HB20 Comfort"), ("Toyota", "Corolla GLi") };
+    var cities = new[] { ("Fortaleza", "CE"), ("São Paulo", "SP"), ("Belo Horizonte", "MG"), ("Curitiba", "PR"), ("Recife", "PE") };
+    var car = cars[h % cars.Length]; var city = cities[h % cities.Length];
+    return new { placa, marca = car.Item1, modelo = car.Item2, anoFabricacao = 2018 + h % 7, anoModelo = 2019 + h % 7, cor = new[] { "Branca", "Prata", "Preta", "Cinza" }[h % 4], combustivel = "Flex", municipio = city.Item1, uf = city.Item2, fonte = "sandbox/mock (demonstração)" };
+}
+object MockReport(string placa) => new
+{
+    veiculo = MockVehicle(placa),
+    rouboFurto = new { situacao = "Sem registro (demonstração)" },
+    gravame = new { situacao = "Sem gravame (demonstração)" },
+    renajud = new { situacao = "Sem restrições (demonstração)" },
+    debitos = new { total = "R$ 0,00 (demonstração)", itens = Array.Empty<object>() },
+    leilao = new { situacao = "Sem passagem por leilão (demonstração)" },
+    sinistro = new { situacao = "Sem sinistro (demonstração)" },
+    fipe = new { valor = "R$ 62.500,00 (demonstração)" },
+    fonte = "sandbox/mock"
+};
+static bool IsOwnerKey(string key) => Regex.IsMatch(key, "propriet|cpf|cnpj|endereco|endereço|nome.*dono|dono", RegexOptions.IgnoreCase);
+static JsonElement Sanitize(JsonElement el)
+{
+    // Remove recursivamente qualquer dado de proprietário antes de responder/salvar.
+    using var ms = new MemoryStream();
+    using (var w = new Utf8JsonWriter(ms)) WriteSanitized(el, w);
+    return JsonDocument.Parse(ms.ToArray()).RootElement.Clone();
+    static void WriteSanitized(JsonElement e, Utf8JsonWriter w)
+    {
+        switch (e.ValueKind)
+        {
+            case JsonValueKind.Object:
+                w.WriteStartObject();
+                foreach (var prop in e.EnumerateObject())
+                {
+                    if (IsOwnerKey(prop.Name)) continue;
+                    w.WritePropertyName(prop.Name); WriteSanitized(prop.Value, w);
+                }
+                w.WriteEndObject(); break;
+            case JsonValueKind.Array:
+                w.WriteStartArray();
+                foreach (var item in e.EnumerateArray()) WriteSanitized(item, w);
+                w.WriteEndArray(); break;
+            default: e.WriteTo(w); break;
+        }
+    }
+}
+static string? FindValue(JsonElement el, params string[] aliases)
+{
+    if (el.ValueKind == JsonValueKind.Object)
+    {
+        foreach (var prop in el.EnumerateObject())
+        {
+            var key = Regex.Replace(prop.Name.ToLowerInvariant(), "[^a-z0-9]", "");
+            if (aliases.Contains(key) && prop.Value.ValueKind is JsonValueKind.String or JsonValueKind.Number)
+                return prop.Value.ToString();
+        }
+        foreach (var prop in el.EnumerateObject())
+        {
+            var found = FindValue(prop.Value, aliases);
+            if (found is not null) return found;
+        }
+    }
+    else if (el.ValueKind == JsonValueKind.Array)
+    {
+        foreach (var item in el.EnumerateArray())
+        {
+            var found = FindValue(item, aliases);
+            if (found is not null) return found;
+        }
+    }
+    return null;
+}
+static JsonElement? FindSection(JsonElement el, string fragment)
+{
+    if (el.ValueKind == JsonValueKind.Object)
+    {
+        foreach (var prop in el.EnumerateObject())
+            if (prop.Name.Contains(fragment, StringComparison.OrdinalIgnoreCase)) return prop.Value.Clone();
+        foreach (var prop in el.EnumerateObject())
+        {
+            var found = FindSection(prop.Value, fragment);
+            if (found is not null) return found;
+        }
+    }
+    else if (el.ValueKind == JsonValueKind.Array)
+    {
+        foreach (var item in el.EnumerateArray())
+        {
+            var found = FindSection(item, fragment);
+            if (found is not null) return found;
+        }
+    }
+    return null;
+}
+async Task<(object? data, string? erro)> FetchProvider(string placa, bool completa)
+{
+    if (providerName == "mock") return (completa ? MockReport(placa) : MockVehicle(placa), null);
+    var prefix = providerName == "getbyte" ? "GETBYTE" : providerName == "zapcar" ? "ZAPCAR" : null;
+    if (prefix is null) return (null, $"VEHICLE_PROVIDER inválido: '{providerName}'. Use mock, getbyte ou zapcar.");
+    var template = Env($"{prefix}_URL_TEMPLATE");
+    var apiKey = Env($"{prefix}_API_KEY");
+    if (string.IsNullOrWhiteSpace(template) || string.IsNullOrWhiteSpace(apiKey))
+        return (null, $"Pendência: configure {prefix}_URL_TEMPLATE (com {{placa}} e {{tipo}}) e {prefix}_API_KEY no ambiente do backend. Sem isso, use VEHICLE_PROVIDER=mock.");
+    var url = template.Replace("{placa}", Uri.EscapeDataString(placa)).Replace("{tipo}", completa ? "completa" : "gratis");
+    using var req = new HttpRequestMessage(HttpMethod.Get, url);
+    var header = Env($"{prefix}_AUTH_HEADER", "Authorization");
+    var value = header.Equals("Authorization", StringComparison.OrdinalIgnoreCase) ? $"Bearer {apiKey}" : apiKey;
+    req.Headers.TryAddWithoutValidation(header, value);
+    try
+    {
+        using var resp = await http.SendAsync(req);
+        var body = await resp.Content.ReadAsStringAsync();
+        if (!resp.IsSuccessStatusCode) return (null, $"{providerName} respondeu {(int)resp.StatusCode}. Verifique chave/saldo/plano da API.");
+        var clean = Sanitize(JsonDocument.Parse(body).RootElement);
+        if (!completa)
+        {
+            return (new
+            {
+                placa,
+                marca = FindValue(clean, "marca"),
+                modelo = FindValue(clean, "modelo", "versao"),
+                anoFabricacao = FindValue(clean, "anofabricacao", "anofab"),
+                anoModelo = FindValue(clean, "anomodelo"),
+                cor = FindValue(clean, "cor"),
+                combustivel = FindValue(clean, "combustivel"),
+                municipio = FindValue(clean, "municipio", "cidade"),
+                uf = FindValue(clean, "uf", "estado"),
+                fonte = providerName
+            }, null);
+        }
+        object Section(string fragment) => FindSection(clean, fragment) is JsonElement s ? s : new { situacao = "Não retornado pela fonte" };
+        return (new
+        {
+            veiculo = new
+            {
+                placa,
+                marca = FindValue(clean, "marca"),
+                modelo = FindValue(clean, "modelo", "versao"),
+                anoFabricacao = FindValue(clean, "anofabricacao", "anofab"),
+                anoModelo = FindValue(clean, "anomodelo"),
+                cor = FindValue(clean, "cor"),
+                combustivel = FindValue(clean, "combustivel"),
+                municipio = FindValue(clean, "municipio", "cidade"),
+                uf = FindValue(clean, "uf", "estado")
+            },
+            rouboFurto = Section("roubo"),
+            gravame = Section("gravame"),
+            renajud = Section("renajud"),
+            debitos = Section("debito"),
+            leilao = Section("leilao"),
+            sinistro = Section("sinistro"),
+            fipe = Section("fipe"),
+            fonte = providerName
+        }, null);
+    }
+    catch (Exception ex) { return (null, $"Falha ao consultar {providerName}: {ex.Message}"); }
+}
+
+// ---------- Rotas públicas ----------
+app.MapGet("/health", () => Results.Json(new { ok = true, provedor = providerName, mercadoPagoSandbox = mpSandbox }));
+app.MapGet("/api/config", () => Results.Json(new { precoRelatorio = preco, provedor = providerName, mercadoPagoConfigurado = !string.IsNullOrWhiteSpace(mpToken), sandbox = mpSandbox || providerName == "mock" }));
+app.MapGet("/api/consulta/gratis/{placa}", async (string placa) =>
+{
+    placa = NormPlate(placa);
+    if (!ValidPlate(placa)) return Erro("Placa inválida. Use ABC1234 ou ABC1D23.");
+    var (data, erro) = await FetchProvider(placa, completa: false);
+    return erro is not null ? Erro(erro, 503) : Results.Json(data, jsonOpts);
+});
+
+// ---------- Contas (SaaS multiusuário) ----------
+app.MapPost("/api/auth/registrar", (AuthRequest body) =>
+{
+    var email = (body.Email ?? "").Trim().ToLowerInvariant();
+    if (!email.Contains('@') || (body.Senha ?? "").Length < 8) return Erro("Informe e-mail válido e senha com pelo menos 8 caracteres.");
+    if (store.Users.Any(u => u.Email == email)) return Erro("E-mail já cadastrado. Faça login.", 409);
+    var salt = Convert.ToBase64String(RandomNumberGenerator.GetBytes(16));
+    var user = new User { Id = Guid.NewGuid().ToString("N"), Email = email, Salt = salt, PasswordHash = HashPassword(body.Senha!, salt), CriadoEm = DateTimeOffset.UtcNow };
+    store.Users.Add(user); store.Save();
+    return Results.Json(new { token = MakeToken(user), email });
+});
+app.MapPost("/api/auth/login", (AuthRequest body) =>
+{
+    var email = (body.Email ?? "").Trim().ToLowerInvariant();
+    var user = store.Users.FirstOrDefault(u => u.Email == email);
+    if (user is null || HashPassword(body.Senha ?? "", user.Salt) != user.PasswordHash) return Erro("E-mail ou senha inválidos.", 401);
+    return Results.Json(new { token = MakeToken(user), email });
+});
+
+// ---------- Pedidos + Mercado Pago Pix ----------
+object OrderView(Order o) => new { o.Id, o.Placa, preco = o.Preco, o.Status, o.Sandbox, o.PixCopiaECola, o.PixQrCodeBase64, o.CriadoEm, o.PagoEm };
+app.MapPost("/api/pedidos", async (HttpRequest req, OrderRequest body) =>
+{
+    var user = CurrentUser(req);
+    if (user is null) return Erro("Faça login para comprar o relatório.", 401);
+    var placa = NormPlate(body.Placa);
+    if (!ValidPlate(placa)) return Erro("Placa inválida.");
+    var order = new Order { Id = Guid.NewGuid().ToString("N"), UserId = user.Id, Placa = placa, Preco = preco, Status = "aguardando_pagamento", Sandbox = mpSandbox, CriadoEm = DateTimeOffset.UtcNow };
+    if (string.IsNullOrWhiteSpace(mpToken))
+    {
+        // Mock: nenhum pagamento real. Simulação disponível só neste modo.
+        order.PixCopiaECola = $"00020101021226880014br.gov.bcb.pix2566sandbox-consulta-placa-{placa}5204000053039865405{preco.ToString("0.00", CultureInfo.InvariantCulture)}5802BR5913CONSULTA PLACA6009FORTALEZA62070503***6304MOCK";
+    }
+    else
+    {
+        // Checkout Pix Mercado Pago (token de teste = sandbox; token de produção = cobrança real).
+        var payload = new Dictionary<string, object?>
+        {
+            ["transaction_amount"] = preco,
+            ["description"] = $"Relatório completo da placa {placa}",
+            ["payment_method_id"] = "pix",
+            ["external_reference"] = order.Id,
+            ["payer"] = new { email = user.Email }
+        };
+        var publicBase = Env("PUBLIC_BASE_URL").TrimEnd('/');
+        if (!string.IsNullOrWhiteSpace(publicBase)) payload["notification_url"] = $"{publicBase}/webhooks/mercadopago";
+        using var mpReq = new HttpRequestMessage(HttpMethod.Post, "https://api.mercadopago.com/v1/payments");
+        mpReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", mpToken);
+        mpReq.Headers.TryAddWithoutValidation("X-Idempotency-Key", order.Id);
+        mpReq.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+        try
+        {
+            using var resp = await http.SendAsync(mpReq);
+            var text = await resp.Content.ReadAsStringAsync();
+            if (!resp.IsSuccessStatusCode) return Erro($"Mercado Pago recusou a criação do Pix ({(int)resp.StatusCode}). Verifique MP_ACCESS_TOKEN/saldo/conta.", 502);
+            using var doc = JsonDocument.Parse(text);
+            var root = doc.RootElement;
+            order.MpPaymentId = root.GetProperty("id").ToString();
+            if (root.TryGetProperty("point_of_interaction", out var poi) && poi.TryGetProperty("transaction_data", out var td))
+            {
+                order.PixCopiaECola = td.TryGetProperty("qr_code", out var qr) ? qr.GetString() : null;
+                order.PixQrCodeBase64 = td.TryGetProperty("qr_code_base64", out var qrb) ? qrb.GetString() : null;
+            }
+        }
+        catch (Exception ex) { return Erro($"Falha ao falar com o Mercado Pago: {ex.Message}", 502); }
+    }
+    store.Orders.Add(order); store.Save();
+    return Results.Json(OrderView(order), jsonOpts);
+});
+app.MapGet("/api/pedidos/{id}", (HttpRequest req, string id) =>
+{
+    var user = CurrentUser(req);
+    var order = store.Orders.FirstOrDefault(o => o.Id == id && user is not null && o.UserId == user.Id);
+    return order is null ? Erro("Pedido não encontrado.", 404) : Results.Json(OrderView(order), jsonOpts);
+});
+app.MapPost("/api/pedidos/{id}/simular-pagamento", (HttpRequest req, string id) =>
+{
+    var user = CurrentUser(req);
+    var order = store.Orders.FirstOrDefault(o => o.Id == id && user is not null && o.UserId == user.Id);
+    if (order is null) return Erro("Pedido não encontrado.", 404);
+    if (!order.Sandbox) return Erro("Simulação permitida apenas em sandbox/mock.", 403);
+    order.Status = "pago"; order.PagoEm = DateTimeOffset.UtcNow; store.Save();
+    return Results.Json(OrderView(order), jsonOpts);
+});
+async Task<(Order? order, IResult? erro)> PaidOrder(HttpRequest req, string id)
+{
+    var user = CurrentUser(req);
+    var order = store.Orders.FirstOrDefault(o => o.Id == id && user is not null && o.UserId == user.Id);
+    if (order is null) return (null, Erro("Pedido não encontrado.", 404));
+    if (order.Status != "pago") return (null, Erro("Pagamento ainda não confirmado.", 402));
+    if (order.RelatorioJson is null)
+    {
+        var (data, erro) = await FetchProvider(order.Placa, completa: true);
+        if (erro is not null) return (null, Erro(erro, 503));
+        order.RelatorioJson = JsonSerializer.Serialize(data, jsonOpts); store.Save();
+    }
+    return (order, null);
+}
+app.MapGet("/api/pedidos/{id}/relatorio", async (HttpRequest req, string id) =>
+{
+    var (order, erro) = await PaidOrder(req, id);
+    return erro ?? Results.Content(order!.RelatorioJson!, "application/json");
+});
+app.MapGet("/api/pedidos/{id}/relatorio.pdf", async (HttpRequest req, string id) =>
+{
+    var (order, erro) = await PaidOrder(req, id);
+    if (erro is not null) return erro;
+    return Results.File(Pdf.Build(order!.Placa, order.RelatorioJson!), "application/pdf", $"relatorio-{order.Placa}.pdf");
+});
+
+// ---------- Webhook Mercado Pago ----------
+app.MapPost("/webhooks/mercadopago", async (HttpRequest req) =>
+{
+    var bodyText = await new StreamReader(req.Body).ReadToEndAsync();
+    string? paymentId = req.Query["data.id"];
+    try
+    {
+        using var doc = JsonDocument.Parse(bodyText);
+        if (doc.RootElement.TryGetProperty("data", out var data) && data.TryGetProperty("id", out var idEl))
+            paymentId ??= idEl.ToString();
+    }
+    catch { /* corpo vazio/inválido: ainda respondemos 200 para não gerar retentativas infinitas */ }
+    var secret = Env("MP_WEBHOOK_SECRET");
+    if (!string.IsNullOrWhiteSpace(secret) && paymentId is not null)
+    {
+        // Validação de assinatura oficial: manifest id:{data.id};request-id:{x-request-id};ts:{ts};
+        var signature = req.Headers["x-signature"].ToString();
+        var requestId = req.Headers["x-request-id"].ToString();
+        var ts = Regex.Match(signature, "ts=([^,]+)").Groups[1].Value;
+        var v1 = Regex.Match(signature, "v1=([^,]+)").Groups[1].Value;
+        using var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(secret));
+        var expected = Convert.ToHexString(hmac.ComputeHash(Encoding.UTF8.GetBytes($"id:{paymentId};request-id:{requestId};ts:{ts};"))).ToLowerInvariant();
+        if (!string.Equals(expected, v1, StringComparison.OrdinalIgnoreCase))
+            return Results.Json(new { erro = "Assinatura inválida." }, statusCode: 401);
+    }
+    if (paymentId is not null && !string.IsNullOrWhiteSpace(mpToken))
+    {
+        using var getReq = new HttpRequestMessage(HttpMethod.Get, $"https://api.mercadopago.com/v1/payments/{paymentId}");
+        getReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", mpToken);
+        using var resp = await http.SendAsync(getReq);
+        if (resp.IsSuccessStatusCode)
+        {
+            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+            var root = doc.RootElement;
+            var status = root.TryGetProperty("status", out var st) ? st.GetString() : null;
+            var extRef = root.TryGetProperty("external_reference", out var er) ? er.GetString() : null;
+            var order = store.Orders.FirstOrDefault(o => o.Id == extRef || o.MpPaymentId == paymentId);
+            if (order is not null && status == "approved" && order.Status != "pago")
+            {
+                order.Status = "pago"; order.PagoEm = DateTimeOffset.UtcNow; order.MpPaymentId = paymentId; store.Save();
+            }
+        }
+    }
+    return Results.Json(new { ok = true });
+});
+
+app.Run();
+
+record AuthRequest(string? Email, string? Senha);
+record OrderRequest(string? Placa);
+class User { public string Id { get; set; } = ""; public string Email { get; set; } = ""; public string Salt { get; set; } = ""; public string PasswordHash { get; set; } = ""; public DateTimeOffset CriadoEm { get; set; } }
+class Order { public string Id { get; set; } = ""; public string UserId { get; set; } = ""; public string Placa { get; set; } = ""; public decimal Preco { get; set; } public string Status { get; set; } = ""; public bool Sandbox { get; set; } public string? MpPaymentId { get; set; } public string? PixCopiaECola { get; set; } public string? PixQrCodeBase64 { get; set; } public string? RelatorioJson { get; set; } public DateTimeOffset CriadoEm { get; set; } public DateTimeOffset? PagoEm { get; set; } }
+class Store
+{
+    // Persistência simples em arquivo JSON (troque por Postgres/SQL Server em escala).
+    private readonly string _file; private readonly JsonSerializerOptions _opts; private readonly object _lock = new();
+    public List<User> Users { get; set; } = new();
+    public List<Order> Orders { get; set; } = new();
+    public Store(string file, JsonSerializerOptions opts)
+    {
+        _file = file; _opts = opts;
+        try
+        {
+            if (File.Exists(file))
+            {
+                var loaded = JsonSerializer.Deserialize<StoreData>(File.ReadAllText(file), opts);
+                if (loaded is not null) { Users = loaded.Users; Orders = loaded.Orders; }
+            }
+        }
+        catch { /* arquivo corrompido: começa vazio em vez de derrubar a API */ }
+    }
+    public void Save()
+    {
+        lock (_lock)
+        {
+            var dir = Path.GetDirectoryName(Path.GetFullPath(_file));
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            File.WriteAllText(_file, JsonSerializer.Serialize(new StoreData { Users = Users, Orders = Orders }, _opts));
+        }
+    }
+    private class StoreData { public List<User> Users { get; set; } = new(); public List<Order> Orders { get; set; } = new(); }
+}
+static class Pdf
+{
+    // PDF mínimo gerado sem dependências externas.
+    public static byte[] Build(string placa, string reportJson)
+    {
+        var lines = new List<string> { "Consulta Placa - Relatorio completo", $"Placa: {placa}", $"Gerado em: {DateTimeOffset.Now:dd/MM/yyyy HH:mm}", "Sem dados do proprietario.", "" };
+        try
+        {
+            using var doc = JsonDocument.Parse(reportJson);
+            Flatten(doc.RootElement, "", lines);
+        }
+        catch { lines.Add(reportJson); }
+        var content = new StringBuilder("BT /F1 11 Tf 50 800 Td 14 TL\n");
+        foreach (var line in lines.Take(52))
+            content.Append('(').Append(Escape(line)).Append(") Tj T*\n");
+        content.Append("ET");
+        var objects = new List<string>
+        {
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+            $"<< /Length {Encoding.ASCII.GetByteCount(content.ToString())} >>\nstream\n{content}\nendstream",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+        };
+        var sb = new StringBuilder("%PDF-1.4\n");
+        var offsets = new List<int>();
+        for (var i = 0; i < objects.Count; i++)
+        {
+            offsets.Add(Encoding.ASCII.GetByteCount(sb.ToString()));
+            sb.Append($"{i + 1} 0 obj\n{objects[i]}\nendobj\n");
+        }
+        var xref = Encoding.ASCII.GetByteCount(sb.ToString());
+        sb.Append($"xref\n0 {objects.Count + 1}\n0000000000 65535 f \n");
+        foreach (var off in offsets) sb.Append($"{off:D10} 00000 n \n");
+        sb.Append($"trailer << /Size {objects.Count + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF");
+        return Encoding.ASCII.GetBytes(sb.ToString());
+    }
+    private static void Flatten(JsonElement el, string prefix, List<string> lines)
+    {
+        if (el.ValueKind == JsonValueKind.Object)
+            foreach (var prop in el.EnumerateObject()) Flatten(prop.Value, string.IsNullOrEmpty(prefix) ? prop.Name : $"{prefix}.{prop.Name}", lines);
+        else if (el.ValueKind == JsonValueKind.Array)
+        {
+            var i = 0;
+            foreach (var item in el.EnumerateArray()) Flatten(item, $"{prefix}[{i++}]", lines);
+        }
+        else lines.Add($"{prefix}: {el}");
+    }
+    private static string Escape(string s)
+    {
+        var normalized = s.Normalize(NormalizationForm.FormD);
+        var ascii = new string(normalized.Where(c => CharUnicodeInfo.GetUnicodeCategory(c) != UnicodeCategory.NonSpacingMark && c < 128).ToArray());
+        if (ascii.Length > 110) ascii = ascii[..110];
+        return ascii.Replace("\\", "\\\\").Replace("(", "\\(").Replace(")", "\\)");
+    }
+}
