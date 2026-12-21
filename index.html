@@ -102,7 +102,7 @@ function validPlate(p){return /^[A-Z]{3}[0-9][A-Z0-9][0-9]{2}$/.test(p)}
 function esc(v){return String(v??'—').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function mockVehicle(p){let h=0;for(const c of p)h=(h*31+c.charCodeAt(0))%9973;const cars=[['Fiat','Argo Drive 1.0'],['Volkswagen','Gol 1.6 MSI'],['Chevrolet','Onix LT'],['Hyundai','HB20 Comfort'],['Toyota','Corolla GLi']];const cities=[['Fortaleza','CE'],['São Paulo','SP'],['Belo Horizonte','MG'],['Curitiba','PR'],['Recife','PE']];const car=cars[h%cars.length],city=cities[h%cities.length];return{placa:p,marca:car[0],modelo:car[1],anoFabricacao:2018+(h%7),anoModelo:2019+(h%7),cor:['Branca','Prata','Preta','Cinza'][h%4],combustivel:'Flex',municipio:city[0],uf:city[1],fonte:'sandbox/mock (demonstração)'}}
 function mockReport(p){const v=mockVehicle(p);return{veiculo:v,rouboFurto:{situacao:'Sem registro (demonstração)'},gravame:{situacao:'Sem gravame (demonstração)'},renajud:{situacao:'Sem restrições (demonstração)'},debitos:{total:'R$ 0,00 (demonstração)',itens:[]},leilao:{situacao:'Sem passagem por leilão (demonstração)'},sinistro:{situacao:'Sem sinistro (demonstração)'},fipe:{valor:'R$ 62.500,00 (demonstração)'},fonte:'sandbox/mock'}}
-async function api(path,opts={}){const r=await fetch(API+path,{...opts,headers:{'Content-Type':'application/json',...(opts.headers||{}),...(token()?{Authorization:'Bearer '+token()}:{})}});const data=await r.json().catch(()=>({}));if(!r.ok)throw new Error(data.erro||data.message||('Erro '+r.status));return data}
+async function api(path,opts={}){const r=await fetch(API+path,{...opts,headers:{'Content-Type':'application/json',...(opts.headers||{}),...(token()?{Authorization:'Bearer '+token()}:{})}});const data=await r.json().catch(()=>({}));if(r.status===401){localStorage.removeItem('cp_token');$('authCard').classList.remove('hidden')}if(!r.ok)throw new Error(data.erro||data.message||('Erro '+r.status));return data}
 function renderFree(v,sandbox){
  $('freeResult').classList.remove('hidden');
  $('modeBadge').textContent=sandbox?'⚠️ Demonstração sandbox/mock — backend/API ainda não configurados':'Fonte: '+(v.fonte||'API');
@@ -144,7 +144,7 @@ async function createOrder(){
   if(o.pixQrCodeBase64){$('qr').src='data:image/png;base64,'+o.pixQrCodeBase64;$('qr').classList.remove('hidden')}
   if(o.sandbox)$('simulateBtn').classList.remove('hidden');
   clearInterval(pollTimer);pollTimer=setInterval(checkOrder,4000);checkOrder();
- }catch(e){$('pixMsg').innerHTML='<span class="err">'+esc(e.message)+'</span>'}
+ }catch(e){$('pixMsg').innerHTML='<span class="err">'+esc(e.message)+'</span>';if(!token()){$('authCard').classList.remove('hidden');$('authCard').scrollIntoView({behavior:'smooth'})}}
 }
 async function checkOrder(){if(!orderId)return;try{const o=await api('/api/pedidos/'+orderId);if(o.status==='pago'){clearInterval(pollTimer);$('pixMsg').innerHTML='<span class="ok">Pagamento confirmado!</span>';loadReport()}}catch(e){}}
 $('simulateBtn').onclick=async()=>{
