@@ -1,0 +1,48 @@
+# Backend Consulta Placa no Render (plano gratuito).
+# Segredos ficam no cofre de variáveis do Render, nunca no repositório.
+# ATENÇÃO anti-perda: o plano gratuito não tem disco persistente; DATA_FILE em /tmp
+# é efêmero (some em redeploy/reinício). Para produção com clientes pagantes,
+# migrar para Postgres gerenciado com backup ou disco persistente pago.
+services:
+  - type: web
+    name: consulta-placa-api
+    runtime: docker
+    plan: free
+    region: virginia
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: ./backend
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: ASPNETCORE_ENVIRONMENT
+        value: Production
+      - key: DATA_FILE
+        value: /tmp/data.json
+      - key: FRONTEND_ORIGIN
+        value: https://tiagomarcelino1.github.io
+      - key: PRECO_RELATORIO
+        value: "29.90"
+      - key: REQUIRE_HTTPS
+        value: "false"
+      - key: JWT_SECRET
+        generateValue: true
+      - key: ADMIN_TOKEN
+        generateValue: true
+      - key: MP_SANDBOX
+        value: "true"
+      - key: VEHICLE_PROVIDER
+        value: mock
+      - key: PUBLIC_BASE_URL
+        sync: false
+      - key: MP_ACCESS_TOKEN
+        sync: false
+      - key: MP_WEBHOOK_SECRET
+        sync: false
+      - key: GETBYTE_URL_TEMPLATE
+        sync: false
+      - key: GETBYTE_API_KEY
+        sync: false
+      - key: ZAPCAR_URL_TEMPLATE
+        sync: false
+      - key: ZAPCAR_API_KEY
+        sync: false
