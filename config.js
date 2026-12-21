@@ -1,6 +1,6 @@
-// URL pública do backend ASP.NET Core (sem barra no final).
-// Vazio = modo sandbox/mock no navegador (demonstração, sem dados reais e sem pagamento real).
-// Exemplo após publicar o backend: apiBase: 'https://consulta-placa-api.exemplo.com'
+// URL pública do backend ASP.NET Core no Render (HTTPS, sem barra no final).
+// Backend em sandbox/mock até MP_ACCESS_TOKEN e API de placa serem configurados
+// no cofre de segredos do Render. Vazio = mock apenas no navegador.
 window.APP_CONFIG = {
-  apiBase: ''
+  apiBase: 'https://consulta-placa-api.onrender.com'
 };
