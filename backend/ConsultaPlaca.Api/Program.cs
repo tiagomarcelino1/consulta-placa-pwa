@@ -441,7 +441,7 @@ class Store
             File.WriteAllText(_file, JsonSerializer.Serialize(new StoreData { Users = Users, Orders = Orders }, _opts));
         }
     }
-    private class StoreData { public List<User> Users { get; set; } = new(); public List<Order> Orders { get; set; } = new(); }
+    public class StoreData { public List<User> Users { get; set; } = new(); public List<Order> Orders { get; set; } = new(); }
 }
 static class Pdf
 {
