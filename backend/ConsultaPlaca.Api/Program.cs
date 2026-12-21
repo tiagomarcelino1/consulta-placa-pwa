@@ -1,16 +1,37 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using System.Threading.RateLimiting;
+using Microsoft.AspNetCore.HttpOverrides;
+using Microsoft.AspNetCore.RateLimiting;
 
 // Consulta Placa — backend SaaS multiusuário (ASP.NET Core, .NET 8)
-// Configuração 100% por variáveis de ambiente (ver .env.example na raiz do repo).
+// Segredos somente por variáveis de ambiente/cofre (ver .env.example e render.yaml).
 // Sem MP_ACCESS_TOKEN e/ou sem chave da API de placa, roda em sandbox/mock:
 // nenhum pagamento real é criado e nenhum dado real de veículo é consultado.
+// Segurança: HTTPS (proxy/Render), CORS restrito, rate limit, headers, logs sem
+// dados sensíveis, webhook assinado com anti-replay, idempotência e backup atômico.
 
 var builder = WebApplication.CreateBuilder(args);
+builder.WebHost.ConfigureKestrel(o => o.Limits.MaxRequestBodySize = 64 * 1024);
+builder.Services.Configure<ForwardedHeadersOptions>(o =>
+{
+    o.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
+    o.KnownNetworks.Clear(); o.KnownProxies.Clear();
+});
+builder.Services.AddRateLimiter(options =>
+{
+    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    void Policy(string name, int permit) => options.AddPolicy(name, ctx =>
+        RateLimitPartition.GetFixedWindowLimiter(
+            ctx.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+            _ => new FixedWindowRateLimiterOptions { PermitLimit = permit, Window = TimeSpan.FromMinutes(1), QueueLimit = 0 }));
+    Policy("consulta", 30); Policy("auth", 10); Policy("pedidos", 20); Policy("webhook", 120); Policy("admin", 5);
+});
 var app = builder.Build();
 
 string Env(string name, string fallback = "") => Environment.GetEnvironmentVariable(name) ?? fallback;
@@ -23,21 +44,50 @@ if (string.IsNullOrWhiteSpace(jwtSecret))
         throw new InvalidOperationException("JWT_SECRET é obrigatório em produção.");
     jwtSecret = "dev-only-secret-troque-em-producao-0123456789";
 }
+if (app.Environment.IsProduction() && jwtSecret.Length < 32)
+    throw new InvalidOperationException("JWT_SECRET deve ter pelo menos 32 caracteres em produção.");
 var mpToken = Env("MP_ACCESS_TOKEN");
 var mpSandbox = string.IsNullOrWhiteSpace(mpToken) || Env("MP_SANDBOX").Equals("true", StringComparison.OrdinalIgnoreCase);
 var providerName = Env("VEHICLE_PROVIDER", "mock").ToLowerInvariant();
+var allowedOrigins = Env("FRONTEND_ORIGIN", "https://tiagomarcelino1.github.io")
+    .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 var store = new Store(Env("DATA_FILE", "data.json"), jsonOpts);
 var http = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
 
+app.UseForwardedHeaders();
+if (Env("REQUIRE_HTTPS").Equals("true", StringComparison.OrdinalIgnoreCase)) app.UseHttpsRedirection();
 app.Use(async (ctx, next) =>
 {
-    var origin = Env("FRONTEND_ORIGIN", "*");
-    ctx.Response.Headers.AccessControlAllowOrigin = origin;
-    ctx.Response.Headers.AccessControlAllowHeaders = "Content-Type, Authorization";
-    ctx.Response.Headers.AccessControlAllowMethods = "GET, POST, OPTIONS";
+    var sw = Stopwatch.StartNew();
+    var requestId = Guid.NewGuid().ToString("N")[..12];
+    ctx.Response.Headers["X-Request-Id"] = requestId;
+    ctx.Response.Headers.XContentTypeOptions = "nosniff";
+    ctx.Response.Headers.XFrameOptions = "DENY";
+    ctx.Response.Headers["Referrer-Policy"] = "no-referrer";
+    ctx.Response.Headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'";
+    ctx.Response.Headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()";
+    if (ctx.Request.IsHttps) ctx.Response.Headers.StrictTransportSecurity = "max-age=31536000; includeSubDomains";
+    if (ctx.Request.Path.StartsWithSegments("/api") || ctx.Request.Path.StartsWithSegments("/webhooks"))
+        ctx.Response.Headers.CacheControl = "no-store";
+    var origin = ctx.Request.Headers.Origin.ToString();
+    if (!string.IsNullOrEmpty(origin) && allowedOrigins.Contains(origin, StringComparer.OrdinalIgnoreCase))
+    {
+        ctx.Response.Headers.AccessControlAllowOrigin = origin;
+        ctx.Response.Headers.Vary = "Origin";
+        ctx.Response.Headers.AccessControlAllowHeaders = "Content-Type, Authorization, Idempotency-Key";
+        ctx.Response.Headers.AccessControlAllowMethods = "GET, POST, OPTIONS";
+        ctx.Response.Headers.AccessControlMaxAge = "600";
+    }
     if (ctx.Request.Method == "OPTIONS") { ctx.Response.StatusCode = 204; return; }
-    await next();
+    try { await next(); }
+    finally
+    {
+        // Log sem dados sensíveis: sem corpo, token, e-mail, senha ou placa completa.
+        var safePath = Regex.Replace(ctx.Request.Path.ToString(), "[A-Z]{3}[0-9][A-Z0-9][0-9]{2}", "***");
+        Console.WriteLine($"{requestId} {ctx.Request.Method} {safePath} {ctx.Response.StatusCode} {sw.ElapsedMilliseconds}ms");
+    }
 });
+app.UseRateLimiter();
 
 static string NormPlate(string? v) => Regex.Replace((v ?? "").ToUpperInvariant(), "[^A-Z0-9]", "");
 static bool ValidPlate(string placa) => Regex.IsMatch(placa, "^[A-Z]{3}[0-9][A-Z0-9][0-9]{2}$");
@@ -104,7 +154,6 @@ object MockReport(string placa) => new
 static bool IsOwnerKey(string key) => Regex.IsMatch(key, "propriet|cpf|cnpj|endereco|endereço|nome.*dono|dono", RegexOptions.IgnoreCase);
 static JsonElement Sanitize(JsonElement el)
 {
-    // Remove recursivamente qualquer dado de proprietário antes de responder/salvar.
     using var ms = new MemoryStream();
     using (var w = new Utf8JsonWriter(ms)) WriteSanitized(el, w);
     return JsonDocument.Parse(ms.ToArray()).RootElement.Clone();
@@ -184,8 +233,10 @@ async Task<(object? data, string? erro)> FetchProvider(string placa, bool comple
     var template = Env($"{prefix}_URL_TEMPLATE");
     var apiKey = Env($"{prefix}_API_KEY");
     if (string.IsNullOrWhiteSpace(template) || string.IsNullOrWhiteSpace(apiKey))
-        return (null, $"Pendência: configure {prefix}_URL_TEMPLATE (com {{placa}} e {{tipo}}) e {prefix}_API_KEY no ambiente do backend. Sem isso, use VEHICLE_PROVIDER=mock.");
+        return (null, $"Pendência: configure {prefix}_URL_TEMPLATE (com {{placa}} e {{tipo}}) e {prefix}_API_KEY no cofre de segredos. Sem isso, use VEHICLE_PROVIDER=mock.");
     var url = template.Replace("{placa}", Uri.EscapeDataString(placa)).Replace("{tipo}", completa ? "completa" : "gratis");
+    if (!url.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+        return (null, $"{prefix}_URL_TEMPLATE deve ser HTTPS.");
     using var req = new HttpRequestMessage(HttpMethod.Get, url);
     var header = Env($"{prefix}_AUTH_HEADER", "Authorization");
     var value = header.Equals("Authorization", StringComparison.OrdinalIgnoreCase) ? $"Bearer {apiKey}" : apiKey;
@@ -196,37 +247,27 @@ async Task<(object? data, string? erro)> FetchProvider(string placa, bool comple
         var body = await resp.Content.ReadAsStringAsync();
         if (!resp.IsSuccessStatusCode) return (null, $"{providerName} respondeu {(int)resp.StatusCode}. Verifique chave/saldo/plano da API.");
         var clean = Sanitize(JsonDocument.Parse(body).RootElement);
+        object Vehicle() => new
+        {
+            placa,
+            marca = FindValue(clean, "marca"),
+            modelo = FindValue(clean, "modelo", "versao"),
+            anoFabricacao = FindValue(clean, "anofabricacao", "anofab"),
+            anoModelo = FindValue(clean, "anomodelo"),
+            cor = FindValue(clean, "cor"),
+            combustivel = FindValue(clean, "combustivel"),
+            municipio = FindValue(clean, "municipio", "cidade"),
+            uf = FindValue(clean, "uf", "estado")
+        };
         if (!completa)
         {
-            return (new
-            {
-                placa,
-                marca = FindValue(clean, "marca"),
-                modelo = FindValue(clean, "modelo", "versao"),
-                anoFabricacao = FindValue(clean, "anofabricacao", "anofab"),
-                anoModelo = FindValue(clean, "anomodelo"),
-                cor = FindValue(clean, "cor"),
-                combustivel = FindValue(clean, "combustivel"),
-                municipio = FindValue(clean, "municipio", "cidade"),
-                uf = FindValue(clean, "uf", "estado"),
-                fonte = providerName
-            }, null);
+            var v = Vehicle();
+            return (new { veiculo = v, fonte = providerName }.veiculo, null);
         }
         object Section(string fragment) => FindSection(clean, fragment) is JsonElement s ? s : new { situacao = "Não retornado pela fonte" };
         return (new
         {
-            veiculo = new
-            {
-                placa,
-                marca = FindValue(clean, "marca"),
-                modelo = FindValue(clean, "modelo", "versao"),
-                anoFabricacao = FindValue(clean, "anofabricacao", "anofab"),
-                anoModelo = FindValue(clean, "anomodelo"),
-                cor = FindValue(clean, "cor"),
-                combustivel = FindValue(clean, "combustivel"),
-                municipio = FindValue(clean, "municipio", "cidade"),
-                uf = FindValue(clean, "uf", "estado")
-            },
+            veiculo = Vehicle(),
             rouboFurto = Section("roubo"),
             gravame = Section("gravame"),
             renajud = Section("renajud"),
@@ -237,11 +278,11 @@ async Task<(object? data, string? erro)> FetchProvider(string placa, bool comple
             fonte = providerName
         }, null);
     }
-    catch (Exception ex) { return (null, $"Falha ao consultar {providerName}: {ex.Message}"); }
+    catch (Exception) { return (null, $"Falha ao consultar {providerName}. Tente novamente."); }
 }
 
 // ---------- Rotas públicas ----------
-app.MapGet("/health", () => Results.Json(new { ok = true, provedor = providerName, mercadoPagoSandbox = mpSandbox }));
+app.MapGet("/health", () => Results.Json(new { ok = true, provedor = providerName, mercadoPagoSandbox = mpSandbox, corsRestrito = true, rateLimit = true }));
 app.MapGet("/api/config", () => Results.Json(new { precoRelatorio = preco, provedor = providerName, mercadoPagoConfigurado = !string.IsNullOrWhiteSpace(mpToken), sandbox = mpSandbox || providerName == "mock" }));
 app.MapGet("/api/consulta/gratis/{placa}", async (string placa) =>
 {
@@ -249,26 +290,29 @@ app.MapGet("/api/consulta/gratis/{placa}", async (string placa) =>
     if (!ValidPlate(placa)) return Erro("Placa inválida. Use ABC1234 ou ABC1D23.");
     var (data, erro) = await FetchProvider(placa, completa: false);
     return erro is not null ? Erro(erro, 503) : Results.Json(data, jsonOpts);
-});
+}).RequireRateLimiting("consulta");
 
 // ---------- Contas (SaaS multiusuário) ----------
 app.MapPost("/api/auth/registrar", (AuthRequest body) =>
 {
     var email = (body.Email ?? "").Trim().ToLowerInvariant();
-    if (!email.Contains('@') || (body.Senha ?? "").Length < 8) return Erro("Informe e-mail válido e senha com pelo menos 8 caracteres.");
+    if (!Regex.IsMatch(email, "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$") || email.Length > 254 || (body.Senha ?? "").Length is < 8 or > 128)
+        return Erro("Informe e-mail válido e senha entre 8 e 128 caracteres.");
     if (store.Users.Any(u => u.Email == email)) return Erro("E-mail já cadastrado. Faça login.", 409);
     var salt = Convert.ToBase64String(RandomNumberGenerator.GetBytes(16));
     var user = new User { Id = Guid.NewGuid().ToString("N"), Email = email, Salt = salt, PasswordHash = HashPassword(body.Senha!, salt), CriadoEm = DateTimeOffset.UtcNow };
     store.Users.Add(user); store.Save();
     return Results.Json(new { token = MakeToken(user), email });
-});
+}).RequireRateLimiting("auth");
 app.MapPost("/api/auth/login", (AuthRequest body) =>
 {
     var email = (body.Email ?? "").Trim().ToLowerInvariant();
     var user = store.Users.FirstOrDefault(u => u.Email == email);
-    if (user is null || HashPassword(body.Senha ?? "", user.Salt) != user.PasswordHash) return Erro("E-mail ou senha inválidos.", 401);
+    var candidate = HashPassword(body.Senha ?? "", user?.Salt ?? Convert.ToBase64String(new byte[16]));
+    if (user is null || !CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(candidate), Encoding.UTF8.GetBytes(user.PasswordHash)))
+        return Erro("E-mail ou senha inválidos.", 401);
     return Results.Json(new { token = MakeToken(user), email });
-});
+}).RequireRateLimiting("auth");
 
 // ---------- Pedidos + Mercado Pago Pix ----------
 object OrderView(Order o) => new { o.Id, o.Placa, preco = o.Preco, o.Status, o.Sandbox, o.PixCopiaECola, o.PixQrCodeBase64, o.CriadoEm, o.PagoEm };
@@ -278,15 +322,23 @@ app.MapPost("/api/pedidos", async (HttpRequest req, OrderRequest body) =>
     if (user is null) return Erro("Faça login para comprar o relatório.", 401);
     var placa = NormPlate(body.Placa);
     if (!ValidPlate(placa)) return Erro("Placa inválida.");
-    var order = new Order { Id = Guid.NewGuid().ToString("N"), UserId = user.Id, Placa = placa, Preco = preco, Status = "aguardando_pagamento", Sandbox = mpSandbox, CriadoEm = DateTimeOffset.UtcNow };
+    var idemKey = req.Headers["Idempotency-Key"].ToString();
+    if (idemKey.Length > 128) return Erro("Idempotency-Key inválida.");
+    if (!string.IsNullOrWhiteSpace(idemKey))
+    {
+        var existing = store.Orders.FirstOrDefault(o => o.UserId == user.Id && o.IdempotencyKey == idemKey);
+        if (existing is not null) return Results.Json(OrderView(existing), jsonOpts);
+    }
+    var order = new Order { Id = Guid.NewGuid().ToString("N"), UserId = user.Id, Placa = placa, Preco = preco, Status = "aguardando_pagamento", Sandbox = mpSandbox, IdempotencyKey = string.IsNullOrWhiteSpace(idemKey) ? null : idemKey, CriadoEm = DateTimeOffset.UtcNow };
     if (string.IsNullOrWhiteSpace(mpToken))
     {
-        // Mock: nenhum pagamento real. Simulação disponível só neste modo.
         order.PixCopiaECola = $"00020101021226880014br.gov.bcb.pix2566sandbox-consulta-placa-{placa}5204000053039865405{preco.ToString("0.00", CultureInfo.InvariantCulture)}5802BR5913CONSULTA PLACA6009FORTALEZA62070503***6304MOCK";
     }
     else
     {
-        // Checkout Pix Mercado Pago (token de teste = sandbox; token de produção = cobrança real).
+        // Anti-perda: não cobrar de verdade sem webhook verificável para liberar o relatório.
+        if (!mpSandbox && (string.IsNullOrWhiteSpace(Env("MP_WEBHOOK_SECRET")) || string.IsNullOrWhiteSpace(Env("PUBLIC_BASE_URL"))))
+            return Erro("Pendência: configure MP_WEBHOOK_SECRET e PUBLIC_BASE_URL antes de cobrar em produção.", 503);
         var payload = new Dictionary<string, object?>
         {
             ["transaction_amount"] = preco,
@@ -315,26 +367,26 @@ app.MapPost("/api/pedidos", async (HttpRequest req, OrderRequest body) =>
                 order.PixQrCodeBase64 = td.TryGetProperty("qr_code_base64", out var qrb) ? qrb.GetString() : null;
             }
         }
-        catch (Exception ex) { return Erro($"Falha ao falar com o Mercado Pago: {ex.Message}", 502); }
+        catch (Exception) { return Erro("Falha ao falar com o Mercado Pago. Tente novamente.", 502); }
     }
     store.Orders.Add(order); store.Save();
     return Results.Json(OrderView(order), jsonOpts);
-});
+}).RequireRateLimiting("pedidos");
 app.MapGet("/api/pedidos/{id}", (HttpRequest req, string id) =>
 {
     var user = CurrentUser(req);
     var order = store.Orders.FirstOrDefault(o => o.Id == id && user is not null && o.UserId == user.Id);
     return order is null ? Erro("Pedido não encontrado.", 404) : Results.Json(OrderView(order), jsonOpts);
-});
+}).RequireRateLimiting("pedidos");
 app.MapPost("/api/pedidos/{id}/simular-pagamento", (HttpRequest req, string id) =>
 {
     var user = CurrentUser(req);
     var order = store.Orders.FirstOrDefault(o => o.Id == id && user is not null && o.UserId == user.Id);
     if (order is null) return Erro("Pedido não encontrado.", 404);
     if (!order.Sandbox) return Erro("Simulação permitida apenas em sandbox/mock.", 403);
-    order.Status = "pago"; order.PagoEm = DateTimeOffset.UtcNow; store.Save();
+    if (order.Status != "pago") { order.Status = "pago"; order.PagoEm = DateTimeOffset.UtcNow; store.Save(); }
     return Results.Json(OrderView(order), jsonOpts);
-});
+}).RequireRateLimiting("pedidos");
 async Task<(Order? order, IResult? erro)> PaidOrder(HttpRequest req, string id)
 {
     var user = CurrentUser(req);
@@ -353,13 +405,24 @@ app.MapGet("/api/pedidos/{id}/relatorio", async (HttpRequest req, string id) =>
 {
     var (order, erro) = await PaidOrder(req, id);
     return erro ?? Results.Content(order!.RelatorioJson!, "application/json");
-});
+}).RequireRateLimiting("pedidos");
 app.MapGet("/api/pedidos/{id}/relatorio.pdf", async (HttpRequest req, string id) =>
 {
     var (order, erro) = await PaidOrder(req, id);
     if (erro is not null) return erro;
     return Results.File(Pdf.Build(order!.Placa, order.RelatorioJson!), "application/pdf", $"relatorio-{order.Placa}.pdf");
-});
+}).RequireRateLimiting("pedidos");
+
+// ---------- Backup administrativo (token só por env/cofre) ----------
+app.MapGet("/api/admin/backup", (HttpRequest req) =>
+{
+    var adminToken = Env("ADMIN_TOKEN");
+    var auth = req.Headers.Authorization.ToString();
+    var presented = auth.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) ? auth[7..] : "";
+    if (adminToken.Length < 32 || !CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(presented.PadRight(64)[..64]), Encoding.UTF8.GetBytes(adminToken.PadRight(64)[..64])))
+        return Erro("Não autorizado.", 401);
+    return Results.File(Encoding.UTF8.GetBytes(store.ExportJson()), "application/json", $"backup-consulta-placa-{DateTimeOffset.UtcNow:yyyyMMdd-HHmm}.json");
+}).RequireRateLimiting("admin");
 
 // ---------- Webhook Mercado Pago ----------
 app.MapPost("/webhooks/mercadopago", async (HttpRequest req) =>
@@ -372,23 +435,32 @@ app.MapPost("/webhooks/mercadopago", async (HttpRequest req) =>
         if (doc.RootElement.TryGetProperty("data", out var data) && data.TryGetProperty("id", out var idEl))
             paymentId ??= idEl.ToString();
     }
-    catch { /* corpo vazio/inválido: ainda respondemos 200 para não gerar retentativas infinitas */ }
+    catch { }
     var secret = Env("MP_WEBHOOK_SECRET");
-    if (!string.IsNullOrWhiteSpace(secret) && paymentId is not null)
+    if (!mpSandbox && string.IsNullOrWhiteSpace(secret))
+        return Erro("Webhook sem segredo configurado.", 503);
+    string? eventKey = null;
+    if (!string.IsNullOrWhiteSpace(secret))
     {
-        // Validação de assinatura oficial: manifest id:{data.id};request-id:{x-request-id};ts:{ts};
+        if (paymentId is null) return Erro("Evento inválido.", 400);
         var signature = req.Headers["x-signature"].ToString();
         var requestId = req.Headers["x-request-id"].ToString();
         var ts = Regex.Match(signature, "ts=([^,]+)").Groups[1].Value;
         var v1 = Regex.Match(signature, "v1=([^,]+)").Groups[1].Value;
+        if (!long.TryParse(ts, out var tsMs)) return Erro("Assinatura inválida.", 401);
+        var eventTime = tsMs > 10_000_000_000 ? DateTimeOffset.FromUnixTimeMilliseconds(tsMs) : DateTimeOffset.FromUnixTimeSeconds(tsMs);
+        if (Math.Abs((DateTimeOffset.UtcNow - eventTime).TotalMinutes) > 5)
+            return Erro("Evento expirado.", 401);
         using var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(secret));
         var expected = Convert.ToHexString(hmac.ComputeHash(Encoding.UTF8.GetBytes($"id:{paymentId};request-id:{requestId};ts:{ts};"))).ToLowerInvariant();
-        if (!string.Equals(expected, v1, StringComparison.OrdinalIgnoreCase))
-            return Results.Json(new { erro = "Assinatura inválida." }, statusCode: 401);
+        if (!CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(expected), Encoding.UTF8.GetBytes(v1.ToLowerInvariant())))
+            return Erro("Assinatura inválida.", 401);
+        eventKey = v1;
+        if (store.ProcessedWebhooks.Contains(eventKey)) return Results.Json(new { ok = true, duplicado = true });
     }
     if (paymentId is not null && !string.IsNullOrWhiteSpace(mpToken))
     {
-        using var getReq = new HttpRequestMessage(HttpMethod.Get, $"https://api.mercadopago.com/v1/payments/{paymentId}");
+        using var getReq = new HttpRequestMessage(HttpMethod.Get, $"https://api.mercadopago.com/v1/payments/{Uri.EscapeDataString(paymentId)}");
         getReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", mpToken);
         using var resp = await http.SendAsync(getReq);
         if (resp.IsSuccessStatusCode)
@@ -397,55 +469,72 @@ app.MapPost("/webhooks/mercadopago", async (HttpRequest req) =>
             var root = doc.RootElement;
             var status = root.TryGetProperty("status", out var st) ? st.GetString() : null;
             var extRef = root.TryGetProperty("external_reference", out var er) ? er.GetString() : null;
+            var amount = root.TryGetProperty("transaction_amount", out var am) && am.TryGetDecimal(out var amt) ? amt : 0m;
             var order = store.Orders.FirstOrDefault(o => o.Id == extRef || o.MpPaymentId == paymentId);
-            if (order is not null && status == "approved" && order.Status != "pago")
+            // Só libera com valor conferido (anti-perda/anti-fraude).
+            if (order is not null && status == "approved" && amount == order.Preco && order.Status != "pago")
             {
-                order.Status = "pago"; order.PagoEm = DateTimeOffset.UtcNow; order.MpPaymentId = paymentId; store.Save();
+                order.Status = "pago"; order.PagoEm = DateTimeOffset.UtcNow; order.MpPaymentId = paymentId;
             }
         }
     }
+    if (eventKey is not null) { store.ProcessedWebhooks.Add(eventKey); }
+    store.Save();
     return Results.Json(new { ok = true });
-});
+}).RequireRateLimiting("webhook");
 
 app.Run();
 
 record AuthRequest(string? Email, string? Senha);
 record OrderRequest(string? Placa);
 class User { public string Id { get; set; } = ""; public string Email { get; set; } = ""; public string Salt { get; set; } = ""; public string PasswordHash { get; set; } = ""; public DateTimeOffset CriadoEm { get; set; } }
-class Order { public string Id { get; set; } = ""; public string UserId { get; set; } = ""; public string Placa { get; set; } = ""; public decimal Preco { get; set; } public string Status { get; set; } = ""; public bool Sandbox { get; set; } public string? MpPaymentId { get; set; } public string? PixCopiaECola { get; set; } public string? PixQrCodeBase64 { get; set; } public string? RelatorioJson { get; set; } public DateTimeOffset CriadoEm { get; set; } public DateTimeOffset? PagoEm { get; set; } }
+class Order { public string Id { get; set; } = ""; public string UserId { get; set; } = ""; public string Placa { get; set; } = ""; public decimal Preco { get; set; } public string Status { get; set; } = ""; public bool Sandbox { get; set; } public string? IdempotencyKey { get; set; } public string? MpPaymentId { get; set; } public string? PixCopiaECola { get; set; } public string? PixQrCodeBase64 { get; set; } public string? RelatorioJson { get; set; } public DateTimeOffset CriadoEm { get; set; } public DateTimeOffset? PagoEm { get; set; } }
 class Store
 {
-    // Persistência simples em arquivo JSON (troque por Postgres/SQL Server em escala).
+    // Persistência JSON com escrita atômica + backup .bak e recuperação automática.
+    // Em escala/anti-perda total, migrar para Postgres gerenciado com backup.
     private readonly string _file; private readonly JsonSerializerOptions _opts; private readonly object _lock = new();
     public List<User> Users { get; set; } = new();
     public List<Order> Orders { get; set; } = new();
+    public List<string> ProcessedWebhooks { get; set; } = new();
     public Store(string file, JsonSerializerOptions opts)
     {
         _file = file; _opts = opts;
+        if (!TryLoad(_file)) TryLoad(_file + ".bak");
+    }
+    private bool TryLoad(string path)
+    {
         try
         {
-            if (File.Exists(file))
-            {
-                var loaded = JsonSerializer.Deserialize<StoreData>(File.ReadAllText(file), opts);
-                if (loaded is not null) { Users = loaded.Users; Orders = loaded.Orders; }
-            }
+            if (!File.Exists(path)) return false;
+            var loaded = JsonSerializer.Deserialize<StoreData>(File.ReadAllText(path), _opts);
+            if (loaded is null) return false;
+            Users = loaded.Users; Orders = loaded.Orders; ProcessedWebhooks = loaded.ProcessedWebhooks;
+            return true;
         }
-        catch { /* arquivo corrompido: começa vazio em vez de derrubar a API */ }
+        catch { return false; }
+    }
+    public string ExportJson()
+    {
+        lock (_lock) return JsonSerializer.Serialize(new StoreData { Users = Users, Orders = Orders, ProcessedWebhooks = ProcessedWebhooks }, _opts);
     }
     public void Save()
     {
         lock (_lock)
         {
-            var dir = Path.GetDirectoryName(Path.GetFullPath(_file));
+            var full = Path.GetFullPath(_file);
+            var dir = Path.GetDirectoryName(full);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-            File.WriteAllText(_file, JsonSerializer.Serialize(new StoreData { Users = Users, Orders = Orders }, _opts));
+            var tmp = full + ".tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(new StoreData { Users = Users, Orders = Orders, ProcessedWebhooks = ProcessedWebhooks }, _opts));
+            if (File.Exists(full)) File.Copy(full, full + ".bak", overwrite: true);
+            File.Move(tmp, full, overwrite: true);
         }
     }
-    public class StoreData { public List<User> Users { get; set; } = new(); public List<Order> Orders { get; set; } = new(); }
+    public class StoreData { public List<User> Users { get; set; } = new(); public List<Order> Orders { get; set; } = new(); public List<string> ProcessedWebhooks { get; set; } = new(); }
 }
 static class Pdf
 {
-    // PDF mínimo gerado sem dependências externas.
     public static byte[] Build(string placa, string reportJson)
     {
         var lines = new List<string> { "Consulta Placa - Relatorio completo", $"Placa: {placa}", $"Gerado em: {DateTimeOffset.Now:dd/MM/yyyy HH:mm}", "Sem dados do proprietario.", "" };
