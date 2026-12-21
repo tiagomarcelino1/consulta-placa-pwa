@@ -20,7 +20,7 @@ main{max-width:720px;margin:0 auto;padding:16px 14px 48px}
 .card{background:#fff;border-radius:18px;padding:20px;margin:16px 0;box-shadow:0 6px 24px rgba(11,61,92,.12)}
 .plate{display:flex;gap:10px;flex-wrap:wrap}.plate input{flex:1;min-width:200px;font-size:26px;font-weight:800;letter-spacing:3px;text-transform:uppercase;text-align:center;padding:14px;border:3px solid #0b3d5c;border-radius:12px;background:#fff}
 button{background:#0e7c86;color:#fff;border:0;border-radius:12px;padding:14px 18px;font-size:17px;font-weight:700;cursor:pointer}button:disabled{opacity:.55}
-button.secondary{background:#0b3d5c}button.ghost{background:#e7eff5;color:#0b3d5c}
+#installBtn,#buyBtn,#pdfBtn,#simulateBtn{display:block;margin:14px auto;text-align:center}button.secondary{background:#0b3d5c}button.ghost{background:#e7eff5;color:#0b3d5c}
 input[type=email],input[type=password]{width:100%;padding:13px;border:1.5px solid #b9cbd8;border-radius:10px;font-size:16px;margin:6px 0 12px}
 label{font-weight:700}.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}.item{background:#f2f7fa;border-radius:12px;padding:12px}.item b{display:block;color:#0b3d5c;font-size:13px;text-transform:uppercase}.item span{font-size:18px;font-weight:700}
 .price{font-size:36px;font-weight:900;color:#0b3d5c}.badge{display:inline-block;background:#fff3cd;color:#7a5b00;border-radius:999px;padding:4px 10px;font-weight:700;font-size:13px}
@@ -102,7 +102,7 @@ function validPlate(p){return /^[A-Z]{3}[0-9][A-Z0-9][0-9]{2}$/.test(p)}
 function esc(v){return String(v??'—').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function mockVehicle(p){let h=0;for(const c of p)h=(h*31+c.charCodeAt(0))%9973;const cars=[['Fiat','Argo Drive 1.0'],['Volkswagen','Gol 1.6 MSI'],['Chevrolet','Onix LT'],['Hyundai','HB20 Comfort'],['Toyota','Corolla GLi']];const cities=[['Fortaleza','CE'],['São Paulo','SP'],['Belo Horizonte','MG'],['Curitiba','PR'],['Recife','PE']];const car=cars[h%cars.length],city=cities[h%cities.length];return{placa:p,marca:car[0],modelo:car[1],anoFabricacao:2018+(h%7),anoModelo:2019+(h%7),cor:['Branca','Prata','Preta','Cinza'][h%4],combustivel:'Flex',municipio:city[0],uf:city[1],fonte:'sandbox/mock (demonstração)'}}
 function mockReport(p){const v=mockVehicle(p);return{veiculo:v,rouboFurto:{situacao:'Sem registro (demonstração)'},gravame:{situacao:'Sem gravame (demonstração)'},renajud:{situacao:'Sem restrições (demonstração)'},debitos:{total:'R$ 0,00 (demonstração)',itens:[]},leilao:{situacao:'Sem passagem por leilão (demonstração)'},sinistro:{situacao:'Sem sinistro (demonstração)'},fipe:{valor:'R$ 62.500,00 (demonstração)'},fonte:'sandbox/mock'}}
-async function api(path,opts={}){const r=await fetch(API+path,{...opts,headers:{'Content-Type':'application/json',...(token()?{Authorization:'Bearer '+token()}:{})}});const data=await r.json().catch(()=>({}));if(!r.ok)throw new Error(data.erro||data.message||('Erro '+r.status));return data}
+async function api(path,opts={}){const r=await fetch(API+path,{...opts,headers:{'Content-Type':'application/json',...(opts.headers||{}),...(token()?{Authorization:'Bearer '+token()}:{})}});const data=await r.json().catch(()=>({}));if(!r.ok)throw new Error(data.erro||data.message||('Erro '+r.status));return data}
 function renderFree(v,sandbox){
  $('freeResult').classList.remove('hidden');
  $('modeBadge').textContent=sandbox?'⚠️ Demonstração sandbox/mock — backend/API ainda não configurados':'Fonte: '+(v.fonte||'API');
@@ -138,7 +138,7 @@ async function createOrder(){
   $('simulateBtn').classList.remove('hidden');$('pixMsg').textContent='Modo demonstração: simule a aprovação para ver o relatório.';return;
  }
  try{
-  const o=await api('/api/pedidos',{method:'POST',body:JSON.stringify({placa:plate})});
+  let idem=sessionStorage.getItem('cp_idem_'+plate);if(!idem){idem=(crypto.randomUUID?crypto.randomUUID():String(Date.now())+Math.random());sessionStorage.setItem('cp_idem_'+plate,idem)}const o=await api('/api/pedidos',{method:'POST',headers:{'Idempotency-Key':idem},body:JSON.stringify({placa:plate})});
   orderId=o.id;$('pixCode').value=o.pixCopiaECola||'';
   $('pixMode').textContent=o.sandbox?'Sandbox Mercado Pago / mock':'Pague com Pix pelo app do seu banco.';
   if(o.pixQrCodeBase64){$('qr').src='data:image/png;base64,'+o.pixQrCodeBase64;$('qr').classList.remove('hidden')}
