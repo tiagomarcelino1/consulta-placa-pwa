@@ -29,6 +29,7 @@ jobs:
         env:
           ASPNETCORE_URLS: http://127.0.0.1:8080
           DATA_FILE: /tmp/data.json
+          JWT_SECRET: segredo-de-teste-ci
         run: |
           dotnet backend/ConsultaPlaca.Api/bin/Release/net8.0/ConsultaPlaca.Api.dll &
           for i in $(seq 1 30); do curl -fs http://127.0.0.1:8080/health && break || sleep 1; done
@@ -42,6 +43,7 @@ jobs:
           curl -fs "http://127.0.0.1:8080/api/pedidos/$ID/relatorio.pdf" -H "Authorization: Bearer $TOKEN" -o /tmp/relatorio.pdf
           head -c 4 /tmp/relatorio.pdf | grep -q '%PDF'
           echo "Smoke test OK"
+          kill %1 || true
 
   deploy:
     name: Publicar GitHub Pages
