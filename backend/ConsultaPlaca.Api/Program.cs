@@ -8,6 +8,7 @@ using System.Text.RegularExpressions;
 using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.AspNetCore.RateLimiting;
+using Npgsql;
 
 // Consulta Placa — backend SaaS multiusuário (ASP.NET Core, .NET 8)
 // Segredos somente por variáveis de ambiente/cofre (ver .env.example e render.yaml).
@@ -51,7 +52,9 @@ var mpSandbox = string.IsNullOrWhiteSpace(mpToken) || Env("MP_SANDBOX").Equals("
 var providerName = Env("VEHICLE_PROVIDER", "mock").ToLowerInvariant();
 var allowedOrigins = Env("FRONTEND_ORIGIN", "https://tiagomarcelino1.github.io")
     .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-var store = new Store(Env("DATA_FILE", "data.json"), jsonOpts);
+var store = new Store(Env("DATA_FILE", "data.json"), Env("DATABASE_URL"), jsonOpts);
+if (app.Environment.IsProduction() && !store.UsesPostgres && Env("REQUIRE_DATABASE").Equals("true", StringComparison.OrdinalIgnoreCase))
+    throw new InvalidOperationException("DATABASE_URL é obrigatório quando REQUIRE_DATABASE=true.");
 var http = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
 
 app.UseForwardedHeaders();
@@ -315,7 +318,7 @@ async Task<(object? data, string? erro)> FetchProvider(string placa, bool comple
 }
 
 // ---------- Rotas públicas ----------
-app.MapGet("/health", () => Results.Json(new { ok = true, provedor = providerName, mercadoPagoSandbox = mpSandbox, corsRestrito = true, rateLimit = true }));
+app.MapGet("/health", () => Results.Json(new { ok = true, status = "ok", mpSandbox, provedor = providerName, mercadoPagoSandbox = mpSandbox, banco = store.UsesPostgres ? "postgres" : "json-efemero", corsRestrito = true, rateLimit = true }));
 app.MapGet("/api/config", () => Results.Json(new { precoRelatorio = preco, provedor = providerName, mercadoPagoConfigurado = !string.IsNullOrWhiteSpace(mpToken), sandbox = mpSandbox || providerName == "mock" }));
 app.MapGet("/api/consulta/gratis/{placa}", async (string placa) =>
 {
@@ -524,16 +527,70 @@ class User { public string Id { get; set; } = ""; public string Email { get; set
 class Order { public string Id { get; set; } = ""; public string UserId { get; set; } = ""; public string Placa { get; set; } = ""; public decimal Preco { get; set; } public string Status { get; set; } = ""; public bool Sandbox { get; set; } public string? IdempotencyKey { get; set; } public string? MpPaymentId { get; set; } public string? PixCopiaECola { get; set; } public string? PixQrCodeBase64 { get; set; } public string? RelatorioJson { get; set; } public DateTimeOffset CriadoEm { get; set; } public DateTimeOffset? PagoEm { get; set; } }
 class Store
 {
-    // Persistência JSON com escrita atômica + backup .bak e recuperação automática.
-    // Em escala/anti-perda total, migrar para Postgres gerenciado com backup.
-    private readonly string _file; private readonly JsonSerializerOptions _opts; private readonly object _lock = new();
+    // Produção: Postgres (DATABASE_URL) com tabelas users/orders/processed_webhooks.
+    // Fallback local/sandbox: JSON atômico. Save() grava em transação no Postgres.
+    private readonly string _file; private readonly string? _databaseUrl; private readonly JsonSerializerOptions _opts; private readonly object _lock = new();
+    public bool UsesPostgres => !string.IsNullOrWhiteSpace(_databaseUrl);
     public List<User> Users { get; set; } = new();
     public List<Order> Orders { get; set; } = new();
     public List<string> ProcessedWebhooks { get; set; } = new();
-    public Store(string file, JsonSerializerOptions opts)
+    public Store(string file, string? databaseUrl, JsonSerializerOptions opts)
     {
-        _file = file; _opts = opts;
-        if (!TryLoad(_file)) TryLoad(_file + ".bak");
+        _file = file; _databaseUrl = string.IsNullOrWhiteSpace(databaseUrl) ? null : databaseUrl; _opts = opts;
+        if (UsesPostgres) { InitPostgres(); LoadPostgres(); }
+        else if (!TryLoad(_file)) TryLoad(_file + ".bak");
+    }
+    private string ConnectionString()
+    {
+        var url = _databaseUrl!;
+        if (!url.StartsWith("postgres://", StringComparison.OrdinalIgnoreCase) && !url.StartsWith("postgresql://", StringComparison.OrdinalIgnoreCase)) return url;
+        var uri = new Uri(url);
+        var userInfo = uri.UserInfo.Split(':', 2);
+        var b = new NpgsqlConnectionStringBuilder
+        {
+            Host = uri.Host, Port = uri.Port > 0 ? uri.Port : 5432,
+            Database = uri.AbsolutePath.TrimStart('/'),
+            Username = Uri.UnescapeDataString(userInfo[0]),
+            Password = userInfo.Length > 1 ? Uri.UnescapeDataString(userInfo[1]) : "",
+            SslMode = SslMode.Require, Pooling = true, MaxPoolSize = 5
+        };
+        return b.ConnectionString;
+    }
+    private void InitPostgres()
+    {
+        using var conn = new NpgsqlConnection(ConnectionString()); conn.Open();
+        using var cmd = new NpgsqlCommand(@"
+CREATE TABLE IF NOT EXISTS users (
+  id text PRIMARY KEY, email text NOT NULL UNIQUE, salt text NOT NULL,
+  password_hash text NOT NULL, criado_em timestamptz NOT NULL);
+CREATE TABLE IF NOT EXISTS orders (
+  id text PRIMARY KEY, user_id text NOT NULL REFERENCES users(id),
+  placa text NOT NULL, preco numeric(12,2) NOT NULL, status text NOT NULL,
+  sandbox boolean NOT NULL, idempotency_key text, mp_payment_id text,
+  pix_copia_e_cola text, pix_qr_code_base64 text, relatorio_json jsonb,
+  criado_em timestamptz NOT NULL, pago_em timestamptz);
+CREATE UNIQUE INDEX IF NOT EXISTS orders_user_idempotency_idx
+  ON orders(user_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS orders_user_idx ON orders(user_id, criado_em DESC);
+CREATE TABLE IF NOT EXISTS processed_webhooks (
+  event_key text PRIMARY KEY, processed_at timestamptz NOT NULL DEFAULT now());", conn);
+        cmd.ExecuteNonQuery();
+    }
+    private void LoadPostgres()
+    {
+        using var conn = new NpgsqlConnection(ConnectionString()); conn.Open();
+        using (var cmd = new NpgsqlCommand("SELECT id,email,salt,password_hash,criado_em FROM users", conn))
+        using (var r = cmd.ExecuteReader())
+            while (r.Read()) Users.Add(new User { Id=r.GetString(0), Email=r.GetString(1), Salt=r.GetString(2), PasswordHash=r.GetString(3), CriadoEm=r.GetFieldValue<DateTimeOffset>(4) });
+        using (var cmd = new NpgsqlCommand("SELECT id,user_id,placa,preco,status,sandbox,idempotency_key,mp_payment_id,pix_copia_e_cola,pix_qr_code_base64,relatorio_json::text,criado_em,pago_em FROM orders", conn))
+        using (var r = cmd.ExecuteReader())
+            while (r.Read()) Orders.Add(new Order { Id=r.GetString(0), UserId=r.GetString(1), Placa=r.GetString(2), Preco=r.GetDecimal(3), Status=r.GetString(4), Sandbox=r.GetBoolean(5),
+                IdempotencyKey=r.IsDBNull(6)?null:r.GetString(6), MpPaymentId=r.IsDBNull(7)?null:r.GetString(7), PixCopiaECola=r.IsDBNull(8)?null:r.GetString(8),
+                PixQrCodeBase64=r.IsDBNull(9)?null:r.GetString(9), RelatorioJson=r.IsDBNull(10)?null:r.GetString(10), CriadoEm=r.GetFieldValue<DateTimeOffset>(11),
+                PagoEm=r.IsDBNull(12)?null:r.GetFieldValue<DateTimeOffset>(12) });
+        using (var cmd = new NpgsqlCommand("SELECT event_key FROM processed_webhooks", conn))
+        using (var r = cmd.ExecuteReader())
+            while (r.Read()) ProcessedWebhooks.Add(r.GetString(0));
     }
     private bool TryLoad(string path)
     {
@@ -555,6 +612,7 @@ class Store
     {
         lock (_lock)
         {
+            if (UsesPostgres) { SavePostgres(); return; }
             var full = Path.GetFullPath(_file);
             var dir = Path.GetDirectoryName(full);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
@@ -563,6 +621,43 @@ class Store
             if (File.Exists(full)) File.Copy(full, full + ".bak", overwrite: true);
             File.Move(tmp, full, overwrite: true);
         }
+    }
+    private void SavePostgres()
+    {
+        using var conn = new NpgsqlConnection(ConnectionString()); conn.Open();
+        using var tx = conn.BeginTransaction();
+        foreach (var u in Users)
+        {
+            using var cmd = new NpgsqlCommand(@"INSERT INTO users(id,email,salt,password_hash,criado_em) VALUES(@id,@email,@salt,@hash,@criado)
+ON CONFLICT(id) DO UPDATE SET email=EXCLUDED.email,salt=EXCLUDED.salt,password_hash=EXCLUDED.password_hash", conn, tx);
+            cmd.Parameters.AddWithValue("id", u.Id); cmd.Parameters.AddWithValue("email", u.Email);
+            cmd.Parameters.AddWithValue("salt", u.Salt); cmd.Parameters.AddWithValue("hash", u.PasswordHash);
+            cmd.Parameters.AddWithValue("criado", u.CriadoEm); cmd.ExecuteNonQuery();
+        }
+        foreach (var o in Orders)
+        {
+            using var cmd = new NpgsqlCommand(@"INSERT INTO orders(id,user_id,placa,preco,status,sandbox,idempotency_key,mp_payment_id,pix_copia_e_cola,pix_qr_code_base64,relatorio_json,criado_em,pago_em)
+VALUES(@id,@user,@placa,@preco,@status,@sandbox,@idem,@mp,@pix,@qr,@rel::jsonb,@criado,@pago)
+ON CONFLICT(id) DO UPDATE SET status=EXCLUDED.status,mp_payment_id=EXCLUDED.mp_payment_id,pix_copia_e_cola=EXCLUDED.pix_copia_e_cola,
+pix_qr_code_base64=EXCLUDED.pix_qr_code_base64,relatorio_json=EXCLUDED.relatorio_json,pago_em=EXCLUDED.pago_em", conn, tx);
+            cmd.Parameters.AddWithValue("id", o.Id); cmd.Parameters.AddWithValue("user", o.UserId);
+            cmd.Parameters.AddWithValue("placa", o.Placa); cmd.Parameters.AddWithValue("preco", o.Preco);
+            cmd.Parameters.AddWithValue("status", o.Status); cmd.Parameters.AddWithValue("sandbox", o.Sandbox);
+            cmd.Parameters.AddWithValue("idem", (object?)o.IdempotencyKey ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("mp", (object?)o.MpPaymentId ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("pix", (object?)o.PixCopiaECola ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("qr", (object?)o.PixQrCodeBase64 ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("rel", (object?)o.RelatorioJson ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("criado", o.CriadoEm);
+            cmd.Parameters.AddWithValue("pago", (object?)o.PagoEm ?? DBNull.Value);
+            cmd.ExecuteNonQuery();
+        }
+        foreach (var key in ProcessedWebhooks)
+        {
+            using var cmd = new NpgsqlCommand("INSERT INTO processed_webhooks(event_key) VALUES(@key) ON CONFLICT DO NOTHING", conn, tx);
+            cmd.Parameters.AddWithValue("key", key); cmd.ExecuteNonQuery();
+        }
+        tx.Commit();
     }
     public class StoreData { public List<User> Users { get; set; } = new(); public List<Order> Orders { get; set; } = new(); public List<string> ProcessedWebhooks { get; set; } = new(); }
 }
