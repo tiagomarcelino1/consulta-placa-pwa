@@ -8,7 +8,8 @@ RUN dotnet publish ConsultaPlaca.Api/ConsultaPlaca.Api.csproj -c Release -o /app
 FROM mcr.microsoft.com/dotnet/aspnet:8.0
 WORKDIR /app
 COPY --from=build /app .
-ENV ASPNETCORE_URLS=http://0.0.0.0:8080 DATA_FILE=/data/data.json
+ENV DATA_FILE=/data/data.json
 VOLUME ["/data"]
 EXPOSE 8080
-ENTRYPOINT ["dotnet", "ConsultaPlaca.Api.dll"]
+# Render injeta PORT; localmente usa 8080.
+ENTRYPOINT ["sh", "-c", "ASPNETCORE_URLS=http://0.0.0.0:${PORT:-8080} exec dotnet ConsultaPlaca.Api.dll"]
