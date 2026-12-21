@@ -1,0 +1,13 @@
+# Segredos e dados nunca vão para o repositório
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+data.json
+data.json.bak
+data.json.tmp
+backup-*.json
+bin/
+obj/
+_site/
