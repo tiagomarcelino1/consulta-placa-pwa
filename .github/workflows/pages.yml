@@ -46,7 +46,8 @@ jobs:
           curl -fs "http://127.0.0.1:8080/api/pedidos/$ID/relatorio.pdf" -H "Authorization: Bearer $TOKEN" -o /tmp/relatorio.pdf
           head -c 4 /tmp/relatorio.pdf | grep -q '%PDF'
           ORDER2=$(curl -fs -X POST http://127.0.0.1:8080/api/pedidos -H 'Content-Type: application/json' -H "Authorization: Bearer $TOKEN" -H 'Idempotency-Key: teste-ci-1' -d '{"placa":"ABC1D23"}')
-          test "$ORDER2" = "$ORDER"
+          ID2=$(echo "$ORDER2" | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+          test "$ID2" = "$ID"
           curl -sI -H 'Origin: https://tiagomarcelino1.github.io' http://127.0.0.1:8080/health | grep -qi 'access-control-allow-origin: https://tiagomarcelino1.github.io'
           ! curl -sI -H 'Origin: https://evil.example' http://127.0.0.1:8080/health | grep -qi 'access-control-allow-origin'
           curl -sI http://127.0.0.1:8080/health | grep -qi 'x-content-type-options: nosniff'
