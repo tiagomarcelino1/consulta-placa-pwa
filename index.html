@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Consulta Placa — grátis e relatório completo</title>
+<meta name="description" content="Consulta gratuita de placa: dados do veículo e município/UF. Relatório completo com roubo/furto, gravame, Renajud, débitos, leilão, sinistro e FIPE em PDF.">
+<meta name="theme-color" content="#0b3d5c">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/icon-192.png">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#eef4f8;color:#12212e}
+header{background:linear-gradient(135deg,#0b3d5c,#0e7c86);color:#fff;padding:28px 18px 22px;text-align:center}
+header h1{margin:0;font-size:32px}header p{margin:8px auto 0;max-width:560px;opacity:.95}
+main{max-width:720px;margin:0 auto;padding:16px 14px 48px}
+.card{background:#fff;border-radius:18px;padding:20px;margin:16px 0;box-shadow:0 6px 24px rgba(11,61,92,.12)}
+.plate{display:flex;gap:10px;flex-wrap:wrap}.plate input{flex:1;min-width:200px;font-size:26px;font-weight:800;letter-spacing:3px;text-transform:uppercase;text-align:center;padding:14px;border:3px solid #0b3d5c;border-radius:12px;background:#fff}
+button{background:#0e7c86;color:#fff;border:0;border-radius:12px;padding:14px 18px;font-size:17px;font-weight:700;cursor:pointer}button:disabled{opacity:.55}
+button.secondary{background:#0b3d5c}button.ghost{background:#e7eff5;color:#0b3d5c}
+input[type=email],input[type=password]{width:100%;padding:13px;border:1.5px solid #b9cbd8;border-radius:10px;font-size:16px;margin:6px 0 12px}
+label{font-weight:700}.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}.item{background:#f2f7fa;border-radius:12px;padding:12px}.item b{display:block;color:#0b3d5c;font-size:13px;text-transform:uppercase}.item span{font-size:18px;font-weight:700}
+.price{font-size:36px;font-weight:900;color:#0b3d5c}.badge{display:inline-block;background:#fff3cd;color:#7a5b00;border-radius:999px;padding:4px 10px;font-weight:700;font-size:13px}
+.hidden{display:none!important}.err{color:#b00020;font-weight:700}.ok{color:#087f3f;font-weight:700}ul{line-height:1.7}textarea{width:100%;min-height:84px;border-radius:10px;border:1.5px solid #b9cbd8;padding:10px}
+#qr{max-width:260px;width:100%;display:block;margin:12px auto}footer{text-align:center;color:#5b7183;padding:20px;font-size:14px}
+@media(max-width:520px){.grid{grid-template-columns:1fr}.plate button{width:100%}header h1{font-size:27px}}
+@media print{header,button,.no-print{display:none!important}body{background:#fff}.card{box-shadow:none}}
+</style>
+</head>
+<body>
+<header>
+<h1>🚗 Consulta Placa</h1>
+<p>Consulta <b>grátis</b> dos dados do veículo e município/UF. Relatório completo por <b>R$ 29,90</b> no Pix, sem dados do proprietário.</p>
+<p><button id="installBtn" class="ghost hidden">📲 Instalar aplicativo</button></p>
+</header>
+<main>
+<section class="card">
+<h2>Consultar placa grátis</h2>
+<div class="plate">
+<input id="plate" maxlength="8" autocomplete="off" autocapitalize="characters" placeholder="ABC1D23" aria-label="Placa do veículo">
+<button id="freeBtn">Consultar grátis</button>
+</div>
+<p id="msg" role="status"></p>
+<div id="freeResult" class="hidden">
+<p><span id="modeBadge" class="badge"></span></p>
+<div id="freeGrid" class="grid"></div>
+</div>
+</section>
+
+<section class="card" id="completeCard">
+<h2>Relatório completo</h2>
+<p class="price">R$ 29,90 <small style="font-size:15px">no Pix</small></p>
+<ul>
+<li>Roubo e furto</li><li>Gravame / alienação fiduciária</li><li>Renajud (restrições judiciais)</li>
+<li>Débitos (IPVA, licenciamento, multas)</li><li>Histórico de leilão</li><li>Sinistro / indenização integral</li>
+<li>Tabela FIPE</li><li>PDF do relatório</li>
+</ul>
+<p><b>Não exibimos dados do proprietário</b> (nome, CPF/CNPJ ou endereço), em respeito à LGPD.</p>
+<button id="buyBtn">Quero o relatório completo</button>
+</section>
+
+<section class="card hidden" id="authCard">
+<h2>Sua conta</h2>
+<p>Entre ou crie sua conta para guardar seus relatórios.</p>
+<label>E-mail<input id="email" type="email" autocomplete="email" placeholder="voce@email.com"></label>
+<label>Senha<input id="password" type="password" autocomplete="current-password" placeholder="mínimo 8 caracteres"></label>
+<div style="display:flex;gap:10px;flex-wrap:wrap">
+<button id="loginBtn">Entrar</button>
+<button id="registerBtn" class="secondary">Criar conta</button>
+</div>
+<p id="authMsg" role="status"></p>
+</section>
+
+<section class="card hidden" id="pixCard">
+<h2>Pagamento Pix — R$ 29,90</h2>
+<p id="pixMode"></p>
+<img id="qr" alt="QR Code Pix" class="hidden">
+<label>Pix copia e cola<textarea id="pixCode" readonly></textarea></label>
+<p><button id="copyBtn" class="ghost">Copiar código Pix</button></p>
+<p id="pixMsg" role="status">Aguardando pagamento…</p>
+<button id="simulateBtn" class="secondary hidden">Simular pagamento aprovado (sandbox)</button>
+</section>
+
+<section class="card hidden" id="reportCard">
+<h2>Relatório completo <span id="reportPlate"></span></h2>
+<div id="reportBody"></div>
+<p class="no-print"><button id="pdfBtn">Baixar PDF</button></p>
+</section>
+</main>
+<footer>Consulta Placa • PWA instalável • Dados conforme a fonte consultada; confira sempre nos órgãos oficiais.</footer>
+<script src="config.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+const API=(window.APP_CONFIG&&window.APP_CONFIG.apiBase||'').replace(/\/$/,'');
+let plate='',orderId=null,pollTimer=null;
+const token=()=>localStorage.getItem('cp_token')||'';
+function normPlate(v){return v.toUpperCase().replace(/[^A-Z0-9]/g,'')}
+function validPlate(p){return /^[A-Z]{3}[0-9][A-Z0-9][0-9]{2}$/.test(p)}
+function esc(v){return String(v??'—').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+function mockVehicle(p){let h=0;for(const c of p)h=(h*31+c.charCodeAt(0))%9973;const cars=[['Fiat','Argo Drive 1.0'],['Volkswagen','Gol 1.6 MSI'],['Chevrolet','Onix LT'],['Hyundai','HB20 Comfort'],['Toyota','Corolla GLi']];const cities=[['Fortaleza','CE'],['São Paulo','SP'],['Belo Horizonte','MG'],['Curitiba','PR'],['Recife','PE']];const car=cars[h%cars.length],city=cities[h%cities.length];return{placa:p,marca:car[0],modelo:car[1],anoFabricacao:2018+(h%7),anoModelo:2019+(h%7),cor:['Branca','Prata','Preta','Cinza'][h%4],combustivel:'Flex',municipio:city[0],uf:city[1],fonte:'sandbox/mock (demonstração)'}}
+function mockReport(p){const v=mockVehicle(p);return{veiculo:v,rouboFurto:{situacao:'Sem registro (demonstração)'},gravame:{situacao:'Sem gravame (demonstração)'},renajud:{situacao:'Sem restrições (demonstração)'},debitos:{total:'R$ 0,00 (demonstração)',itens:[]},leilao:{situacao:'Sem passagem por leilão (demonstração)'},sinistro:{situacao:'Sem sinistro (demonstração)'},fipe:{valor:'R$ 62.500,00 (demonstração)'},fonte:'sandbox/mock'}}
+async function api(path,opts={}){const r=await fetch(API+path,{...opts,headers:{'Content-Type':'application/json',...(token()?{Authorization:'Bearer '+token()}:{})}});const data=await r.json().catch(()=>({}));if(!r.ok)throw new Error(data.erro||data.message||('Erro '+r.status));return data}
+function renderFree(v,sandbox){
+ $('freeResult').classList.remove('hidden');
+ $('modeBadge').textContent=sandbox?'⚠️ Demonstração sandbox/mock — backend/API ainda não configurados':'Fonte: '+(v.fonte||'API');
+ const fields=[['Placa',v.placa],['Marca',v.marca],['Modelo',v.modelo],['Ano',((v.anoFabricacao||'')+'/'+(v.anoModelo||''))],['Cor',v.cor],['Combustível',v.combustivel],['Município',v.municipio],['UF',v.uf]];
+ $('freeGrid').innerHTML=fields.map(f=>'<div class="item"><b>'+esc(f[0])+'</b><span>'+esc(f[1])+'</span></div>').join('');
+}
+$('freeBtn').onclick=async()=>{
+ plate=normPlate($('plate').value);$('plate').value=plate;
+ if(!validPlate(plate)){$('msg').innerHTML='<span class="err">Placa inválida. Use ABC1234 ou ABC1D23.</span>';return}
+ $('msg').textContent='Consultando…';$('freeBtn').disabled=true;
+ try{
+  if(API){renderFree(await api('/api/consulta/gratis/'+plate),false)}
+  else{await new Promise(r=>setTimeout(r,500));renderFree(mockVehicle(plate),true)}
+  $('msg').innerHTML='<span class="ok">Consulta gratuita concluída.</span>';
+ }catch(e){$('msg').innerHTML='<span class="err">'+esc(e.message)+'</span>'}
+ finally{$('freeBtn').disabled=false}
+};
+$('plate').addEventListener('keydown',e=>{if(e.key==='Enter')$('freeBtn').click()});
+$('buyBtn').onclick=()=>{
+ plate=normPlate($('plate').value);
+ if(!validPlate(plate)){$('msg').innerHTML='<span class="err">Informe uma placa válida antes de comprar.</span>';window.scrollTo({top:0,behavior:'smooth'});return}
+ if(API&&!token()){$('authCard').classList.remove('hidden');$('authCard').scrollIntoView({behavior:'smooth'});return}
+ createOrder();
+};
+async function auth(path){try{const d=await api(path,{method:'POST',body:JSON.stringify({email:$('email').value.trim(),senha:$('password').value})});localStorage.setItem('cp_token',d.token);$('authMsg').innerHTML='<span class="ok">Conta conectada.</span>';createOrder()}catch(e){$('authMsg').innerHTML='<span class="err">'+esc(e.message)+'</span>'}}
+$('loginBtn').onclick=()=>auth('/api/auth/login');
+$('registerBtn').onclick=()=>auth('/api/auth/registrar');
+async function createOrder(){
+ $('pixCard').classList.remove('hidden');$('pixCard').scrollIntoView({behavior:'smooth'});
+ if(!API){
+  $('pixMode').innerHTML='<span class="badge">Sandbox/mock — nenhum pagamento real será feito</span>';
+  $('pixCode').value='00020101021226880014br.gov.bcb.pix2566sandbox-consulta-placa-'+plate+'520400005303986540529.905802BR5913CONSULTA PLACA6009FORTALEZA62070503***6304MOCK';
+  $('simulateBtn').classList.remove('hidden');$('pixMsg').textContent='Modo demonstração: simule a aprovação para ver o relatório.';return;
+ }
+ try{
+  const o=await api('/api/pedidos',{method:'POST',body:JSON.stringify({placa:plate})});
+  orderId=o.id;$('pixCode').value=o.pixCopiaECola||'';
+  $('pixMode').textContent=o.sandbox?'Sandbox Mercado Pago / mock':'Pague com Pix pelo app do seu banco.';
+  if(o.pixQrCodeBase64){$('qr').src='data:image/png;base64,'+o.pixQrCodeBase64;$('qr').classList.remove('hidden')}
+  if(o.sandbox)$('simulateBtn').classList.remove('hidden');
+  clearInterval(pollTimer);pollTimer=setInterval(checkOrder,4000);checkOrder();
+ }catch(e){$('pixMsg').innerHTML='<span class="err">'+esc(e.message)+'</span>'}
+}
+async function checkOrder(){if(!orderId)return;try{const o=await api('/api/pedidos/'+orderId);if(o.status==='pago'){clearInterval(pollTimer);$('pixMsg').innerHTML='<span class="ok">Pagamento confirmado!</span>';loadReport()}}catch(e){}}
+$('simulateBtn').onclick=async()=>{
+ if(API&&orderId){try{await api('/api/pedidos/'+orderId+'/simular-pagamento',{method:'POST'});checkOrder();return}catch(e){$('pixMsg').textContent=e.message;return}}
+ $('pixMsg').innerHTML='<span class="ok">Pagamento simulado aprovado (sandbox).</span>';renderReport(mockReport(plate));
+};
+async function loadReport(){try{renderReport(await api('/api/pedidos/'+orderId+'/relatorio'))}catch(e){$('pixMsg').textContent=e.message}}
+function section(title,obj){if(!obj)return'';const rows=Object.entries(obj).filter(([k])=>!/propriet|cpf|cnpj|endereco|nome/i.test(k)).map(([k,v])=>'<div class="item"><b>'+esc(k)+'</b><span>'+esc(typeof v==='object'?JSON.stringify(v):v)+'</span></div>').join('');return '<h3>'+esc(title)+'</h3><div class="grid">'+rows+'</div>'}
+function renderReport(r){
+ $('reportCard').classList.remove('hidden');$('reportPlate').textContent='— '+plate;
+ $('reportBody').innerHTML=section('Veículo',r.veiculo)+section('Roubo e furto',r.rouboFurto)+section('Gravame',r.gravame)+section('Renajud',r.renajud)+section('Débitos',r.debitos)+section('Leilão',r.leilao)+section('Sinistro',r.sinistro)+section('Tabela FIPE',r.fipe)+(r.fonte?'<p><small>Fonte: '+esc(r.fonte)+'</small></p>':'');
+ $('reportCard').scrollIntoView({behavior:'smooth'});
+}
+$('pdfBtn').onclick=async()=>{
+ if(API&&orderId){const r=await fetch(API+'/api/pedidos/'+orderId+'/relatorio.pdf',{headers:{Authorization:'Bearer '+token()}});if(r.ok){const a=document.createElement('a');a.href=URL.createObjectURL(await r.blob());a.download='relatorio-'+plate+'.pdf';a.click();return}}
+ window.print();
+};
+$('copyBtn').onclick=async()=>{await navigator.clipboard.writeText($('pixCode').value);$('pixMsg').textContent='Código Pix copiado.'};
+let deferredInstall=null;
+window.addEventListener('beforeinstallprompt',e=>{e.preventDefault();deferredInstall=e;$('installBtn').classList.remove('hidden')});
+$('installBtn').onclick=async()=>{if(deferredInstall){deferredInstall.prompt();await deferredInstall.userChoice;deferredInstall=null;$('installBtn').classList.add('hidden')}};
+if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js').catch(()=>{});
+</script>
+</body>
+</html>
